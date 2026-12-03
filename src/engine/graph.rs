@@ -81,24 +81,36 @@ pub struct CompiledGraph<S: State, C: Checkpointer> {
     recursion_limit: u32,
 }
 
+
 impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
     pub fn with_recursion_limit(mut self, limit: u32) -> Self {
         self.recursion_limit = limit;
         self
     }
 
-    // 노드를 하나씩 실행한다. 노드가 끝날 때마다 체크포인트를 저장한다.
-    pub async fn invoke(&self, thread_id: &str, mut state: S) -> Result<S> {
-        let mut node = self.entry.clone();
-        
-        for step in 1..=self.recursion_limit {
+    // 처음부터 실행한다.
+    pub async fn invoke(&self, thread_id: &str, state: S) -> Result<S> {
+        self.run(thread_id, self.entry.clone(), state, 1).await
+    }
+
+    // 저장된 마지막 체크포인트에서 이어서 실행한다.
+    pub async fn resume(&self, thread_id: &str) -> Result<S> {
+        let cp = self.saver.load_latest(thread_id).await?.ok_or("저장된 체크포인트가 없습니다.")?;
+        let node = cp.next_node.ok_or("이미 끝난 실행입니다.")?;
+        let state: S = serde_json::from_value(cp.state)?;
+        self.run(thread_id, node, state, cp.step + 1).await
+    }
+
+    // 노드를 하나씩 실행한다. 노드가 끝날 떄마다 체크포인트를 저장한다.
+    async fn run(&self, thread_id: &str, mut node: String, mut state: S, first_step: u32) -> Result<S> {
+        for step in first_step..first_step + self.recursion_limit {
             let run = self.nodes.get(&node).ok_or_else(|| format!("노드 '{node}'가 없습니다."))?;
             state = run(state).await?;
             let next = (self.routers[&node])(&state);
             let (next_node, status) = match &next {
                 Next::Node(n) => (Some(n.clone()), Status::Running),
                 Next::End => (None, Status::Done),
-                Next::Pause => (Some(node.clone()), Status::Waiting), // 재개하면 같은 노드부터
+                Next::Pause => (Some(node.clone()), Status::Waiting),
             };
             self.saver.save(Checkpoint {
                 thread_id: thread_id.to_string(),
@@ -107,8 +119,8 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
                 next_node,
                 status,
                 state: serde_json::to_value(&state)?,
-                })
-                .await?;
+            })
+            .await?;
             match next {
                 Next::Node(n) => node = n,
                 Next::End | Next::Pause => return Ok(state),
@@ -117,6 +129,7 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
         Err(format!("재귀 제한 {}번을 넘었습니다.", self.recursion_limit).into())
     }
 }
+
 
 #[cfg(test)]
 mod tests {

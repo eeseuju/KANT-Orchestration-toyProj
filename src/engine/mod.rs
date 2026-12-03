@@ -1,5 +1,6 @@
 pub mod checkpoint;
 pub mod graph;
+pub mod postgres;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -24,4 +25,24 @@ pub enum Status {
     Running,
     Waiting,
     Done,
+}
+
+// DB에는 글자로 저장한다. (running / waiting / done)
+impl Status {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Waiting => "waiting",
+            Status::Done => "done",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Status> {
+        match s {
+            "running" => Ok(Status::Running),
+            "waiting" => Ok(Status::Waiting),
+            "done" => Ok(Status::Done),
+            other => Err(format!("알 수 없는 상태: {other}").into()),
+        }
+    }
 }
