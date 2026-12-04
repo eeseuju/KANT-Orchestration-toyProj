@@ -63,6 +63,10 @@ impl PgContacts {
             .max_connections(5)
             .connect(database_url)
             .await?;
+        Self::with_pool(pool).await
+    }
+    
+    pub async fn with_pool(pool: PgPool) -> Result<Self> {
         sqlx::raw_sql(include_str!("../../migrations/002_contacts.sql"))
             .execute(&pool)
             .await?;

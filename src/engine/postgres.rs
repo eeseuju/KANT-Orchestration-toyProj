@@ -25,6 +25,10 @@ impl PostgresSaver {
             .await?;
         Ok(Self { pool })
     }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
 }
 
 // DB 한 줄(row)을 Checkpoint로 바꾼다.
