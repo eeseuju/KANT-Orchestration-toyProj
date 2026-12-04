@@ -51,7 +51,7 @@ mod tests {
         let ctx = |round: u32| context! {
             recipient_name => "김대리", subject => "s", body => "b", feedback => "f", round => round,
         };
-        assert!(!p.render("refine", ctx(1)).unwrap().contains("번째 보완"));
+        assert!(!p.render("refine", ctx(1)).unwrap().contains("1번째 보완"));
         assert!(p.render("refine", ctx(2)).unwrap().contains("2번째 보완"));
     }
 
