@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ko">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}음성 메일 에이전트{% endblock %}</title>
+    <style>
+        body {
+            font-family: system-ui, "Malgun Gothic", sans-serif;
+            color: #1a1a1a;
+            background: #f4f5f7;
+            margin: 0;
+            line-height: 1.6;
+        }
+
+        header {
+            background: #1f3a5f;
+            padding: 0.75rem 1rem;
+        }
+
+        header a {
+            color: #ffffff;
+            font-weight: 700;
+            text-decoration: none;
+        }
+
+        main {
+            max-width: 46rem;
+            margin: 1.5rem auto;
+            padding: 0 1rem;
+        }
+
+        h1 {
+            font-size: 1.4rem;
+        }
+
+        h2 {
+            font-size: 1.1rem;
+            margin-top: 2rem;
+        }
+
+        a {
+            color: #0b4f9c;
+        }
+
+        a:focus-visible,
+        button:focus-visible,
+        select:focus-visible {
+            outline: 3px solid #f2a900;
+            outline-offset: 2px;
+        }
+
+        .card {
+            background: #ffffff;
+            border: 1px solid #c9ced6;
+            border-radius: 6px;
+            padding: 1rem 1.25rem;
+        }
+
+        .banner {
+            border-radius: 6px;
+            padding: 0.6rem 1rem;
+            margin-bottom: 1rem;
+        }
+
+        .sim {
+            background: #fff4d6;
+            color: #5c3b00;
+            border: 1px solid #e0b84d;
+        }
+
+        .warn {
+            background: #fdeaea;
+            color: #8a1616;
+            border: 1px solid #d99;
+        }
+
+        .ok {
+            background: #e6f4ea;
+            color: #0f5223;
+            border: 1px solid #8cc79c;
+        }
+
+        dl {
+            display: grid;
+            grid-template-columns: 6rem 1fr;
+            gap: 0.25rem 0.75rem;
+            margin: 0 0 1rem;
+        }
+
+        dt {
+            color: #4a4f57;
+            font-weight: 600;
+        }
+
+        dd {
+            margin: 0;
+        }
+
+        .body {
+            white-space: pre-wrap;
+            border-top: 1px solid #dde1e7;
+            padding-top: 0.75rem;
+        }
+
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            background: #ffffff;
+        }
+
+        th,
+        td {
+            border: 1px solid #c9ced6;
+            padding: 0.4rem 0.6rem;
+            text-align: left;
+            vertical-align: top;
+        }
+
+        th {
+            background: #e9edf2;
+        }
+
+        .muted {
+            color: #4a4f57;
+        }
+
+        .score-good {
+            color: #0f5223;
+            font-weight: 700;
+        }
+
+        .score-mid {
+            color: #7a4b00;
+            font-weight: 700;
+        }
+
+        .score-low {
+            color: #8a1616;
+            font-weight: 700;
+        }
+
+        button {
+            font-size: 1rem;
+            padding: 0.5rem 1.2rem;
+            background: #1f3a5f;
+            color: #ffffff;
+            border: 0;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            background: #6b7685;
+            cursor: not-allowed;
+        }
+
+        select {
+            font-size: 1rem;
+            padding: 0.4rem;
+            min-width: 14rem;
+        }
+    </style>
+</head>
+
+<body>
+    <header><a href="/">음성 메일 에이전트</a></header>
+    <main>
+        {% block content %}{% endblock %}
+    </main>
+</body>
+
+</html>

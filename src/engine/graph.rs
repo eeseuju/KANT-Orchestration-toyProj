@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use tracing::Instrument;
 
 pub const END: &str = "__end__";
 
@@ -16,6 +17,9 @@ pub struct StateGraph<S: State> {
     nodes: HashMap<String, NodeFn<S>>,
     routers: HashMap<String, RouterFn<S>>,
     entry: Option<String>,
+    // 그림(Mermaid)용 기록. 실행에는 쓰이지 않는다.
+    edges: Vec<(String, String)>,    // add_edge로 이은 길 (실선)
+    possible: Vec<(String, String)>, // 조건부 엣지가 갈 수 있다고 알려 준 곳 (점선)
 }
 
 impl<S: State> StateGraph<S> {
@@ -24,6 +28,8 @@ impl<S: State> StateGraph<S> {
             nodes: HashMap::new(),
             routers: HashMap::new(),
             entry: None,
+            edges: Vec::new(),
+            possible: Vec::new(),
         }
     }
 
@@ -46,6 +52,7 @@ impl<S: State> StateGraph<S> {
         };
         self.routers
             .insert(from.to_string(), Arc::new(move |_| next.clone()));
+        self.edges.push((from.to_string(), to.to_string()));
     }
 
     // from 다음엔 상태를 보고 router가 정한 곳으로 간다.
@@ -58,6 +65,37 @@ impl<S: State> StateGraph<S> {
 
     pub fn set_entry_point(&mut self, name: &str) {
         self.entry = Some(name.to_string());
+    }
+
+    // 조건부 엣지는 함수라서 어디로 갈 수 있는지 밖에서 알 수 없다.
+    // 그림에 점선으로 그리려고 갈 수 있는 곳을 직접 알려 준다. (END도 쓸 수 있다.)
+    // shortcut: 라우터 코드와 이 목록이 맞는지는 사람이 맞춘다. compile은 없는 노드 이름만 잡는다.
+    pub fn declare_targets(&mut self, from: &str, targets: &[&str]) {
+        for to in targets {
+            self.possible.push((from.to_string(), to.to_string()));
+        }
+    }
+
+    // Mermaid 흐름도 글을 만든다. 실선은 항상 가는 길, 점선은 조건에 따라 가는 길이다.
+    pub fn to_mermaid(&self) -> String {
+        let name = |n: &str| {
+            if n == END {
+                "__end__([끝])".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        let mut out = String::from("flowchart TD\n");
+        if let Some(entry) = &self.entry {
+            out += &format!("    __start__([시작]) --> {entry}\n");
+        }
+        for (from, to) in &self.edges {
+            out += &format!("    {from} --> {}\n", name(to));
+        }
+        for (from, to) in &self.possible {
+            out += &format!("    {from} -.-> {}\n", name(to));
+        }
+        out
     }
 
     // 그래프를 검사하고 실행 가능한 형태로 만든다.
@@ -78,6 +116,15 @@ impl<S: State> StateGraph<S> {
         for from in self.routers.keys() {
             if !self.nodes.contains_key(from) {
                 return Err(format!("엣지의 출발 노드 '{from}'가 없습니다").into());
+            }
+        }
+        // 점선 도착지가 실제 노드(또는 END)인지 검사
+        for (from, to) in &self.possible {
+            if !self.nodes.contains_key(from) {
+                return Err(format!("declare_targets의 출발 노드 '{from}'가 없습니다").into());
+            }
+            if to != END && !self.nodes.contains_key(to) {
+                return Err(format!("declare_targets의 도착 노드 '{to}'가 없습니다").into());
             }
         }
         Ok(CompiledGraph {
@@ -116,8 +163,13 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
         self
     }
 
-    // 함수가 달려 있을 때만 알린다.
+    // 개발자용 기록(tracing)을 남기고, 함수가 달려 있을 때만 알린다.
     fn emit(&self, e: Event) {
+        match &e {
+            Event::NodeFailed { .. } => tracing::error!(event = ?e),
+            Event::LimitReached { .. } => tracing::warn!(event = ?e),
+            _ => tracing::debug!(event = ?e),
+        }
         if let Some(f) = &self.on_event {
             f(&e);
         }
@@ -140,9 +192,62 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
         self.run(thread_id, node, state, cp.step + 1).await
     }
 
+    // 타임트래블: thread_id의 step 지점까지의 기록을 새 thread_id로 복사하고,
+    // 그 지점의 상태를 edit으로 고쳐 둔다. 이어서 resume(new_thread_id)을 부르면 그 지점부터 다시 실행된다.
+    // 원래 기록은 건드리지 않는다. (같은 thread_id에 덮어쓰면 (thread_id, step) 키가 겹친다.)
+    // shortcut: 복사 도중 저장이 실패하면 새 thread_id에 일부만 남는다. 다른 이름으로 다시 해야 한다.
+    pub async fn fork<F>(
+        &self,
+        thread_id: &str,
+        step: u32,
+        new_thread_id: &str,
+        edit: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(S) -> S,
+    {
+        if self.saver.load_latest(new_thread_id).await?.is_some() {
+            return Err(format!("thread_id '{new_thread_id}'는 이미 사용됐습니다.").into());
+        }
+        let mut cps: Vec<Checkpoint> = self
+            .saver
+            .list(thread_id)
+            .await?
+            .into_iter()
+            .filter(|c| c.step <= step)
+            .collect();
+        let Some(last) = cps.last_mut().filter(|c| c.step == step) else {
+            return Err(format!("'{thread_id}'에 step {step} 기록이 없습니다.").into());
+        };
+        if last.next_node.is_none() {
+            return Err("끝난 지점에서는 이어서 실행할 곳이 없습니다.".into());
+        }
+        let state: S = serde_json::from_value(last.state.clone())?;
+        last.state = serde_json::to_value(edit(state))?;
+
+        for mut cp in cps {
+            cp.thread_id = new_thread_id.to_string();
+            self.saver.save(cp).await?;
+        }
+        Ok(())
+    }
+
+    // 실행 한 번을 "run" 구간(span)으로 감싼다. 그 안에서 남기는 기록에는 thread_id가 자동으로 붙는다.
+    async fn run(
+        &self,
+        thread_id: &str,
+        node: String,
+        state: S,
+        first_step: u32,
+    ) -> Result<S> {
+        self.run_inner(thread_id, node, state, first_step)
+            .instrument(tracing::info_span!("run", thread_id))
+            .await
+    }
+
     // 노드를 하나씩 실행한다. 노드가 끝날 때마다 체크포인트를 저장한다.
     // shortcut: 저장 실패나 없는 노드 이름 같은 엔진 내부 에러는 이벤트 없이 Err로만 돌려준다.
-    async fn run(
+    async fn run_inner(
         &self,
         thread_id: &str,
         mut node: String,
@@ -407,5 +512,107 @@ mod tests {
                 limit: 2,
             })
         );
+    }
+
+    // ---- Mermaid ----
+
+    #[test]
+    fn mermaid_draws_solid_and_dotted_edges() {
+        let mut g = StateGraph::<Counter>::new();
+        g.add_node("a", inc);
+        g.add_node("b", inc);
+        g.set_entry_point("a");
+        g.add_edge("a", "b");
+        g.add_conditional_edges("b", loop_until_3);
+        g.declare_targets("b", &["a", END]);
+
+        let want = "flowchart TD\n\
+                    \x20   __start__([시작]) --> a\n\
+                    \x20   a --> b\n\
+                    \x20   b -.-> a\n\
+                    \x20   b -.-> __end__([끝])\n";
+        assert_eq!(g.to_mermaid(), want);
+    }
+
+    #[test]
+    fn mermaid_draws_end_for_add_edge_to_end() {
+        let mut g = StateGraph::<Counter>::new();
+        g.add_node("a", inc);
+        g.set_entry_point("a");
+        g.add_edge("a", END);
+        assert!(g.to_mermaid().contains("    a --> __end__([끝])\n"));
+    }
+
+    #[test]
+    fn compile_rejects_declared_target_that_does_not_exist() {
+        let mut g = graph(loop_until_3);
+        g.declare_targets("inc", &["oops"]);
+        let err = g.compile(MemorySaver::new()).err().unwrap().to_string();
+        assert!(err.contains("oops"), "{err}");
+
+        let mut g = graph(loop_until_3);
+        g.declare_targets("ghost", &["inc"]);
+        let err = g.compile(MemorySaver::new()).err().unwrap().to_string();
+        assert!(err.contains("ghost"), "{err}");
+
+        // END와 실제 노드는 통과한다.
+        let mut g = graph(loop_until_3);
+        g.declare_targets("inc", &["inc", END]);
+        assert!(g.compile(MemorySaver::new()).is_ok());
+    }
+
+    // ---- 타임트래블 ----
+
+    #[tokio::test]
+    async fn fork_copies_history_and_resumes_with_the_edited_state() {
+        let saver = MemorySaver::new();
+        let app = graph(loop_until_3).compile(saver.clone()).unwrap();
+        app.invoke("t1", Counter { n: 0 }).await.unwrap(); // n: 1, 2, 3
+
+        // step 1(n=1)로 돌아가서 n에 10을 더한 뒤 새 갈래로 이어서 실행한다.
+        app.fork("t1", 1, "t2", |mut s| {
+            s.n += 10;
+            s
+        })
+        .await
+        .unwrap();
+        let copied = saver.list("t2").await.unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].state["n"], 11);
+
+        let out = app.resume("t2").await.unwrap();
+        assert_eq!(out.n, 12); // 11에서 inc 한 번 더 하고 끝 (n >= 3)
+
+        let t2 = saver.list("t2").await.unwrap();
+        assert_eq!(t2.iter().map(|c| c.step).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(t2[1].status, Status::Done);
+
+        // 원래 기록은 그대로다.
+        let t1 = saver.list("t1").await.unwrap();
+        assert_eq!(t1.len(), 3);
+        assert_eq!(t1[0].state["n"], 1);
+        assert_eq!(t1[2].state["n"], 3);
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_bad_requests_and_saves_nothing() {
+        let saver = MemorySaver::new();
+        let app = graph(loop_until_3).compile(saver.clone()).unwrap();
+        app.invoke("t1", Counter { n: 0 }).await.unwrap();
+        app.invoke("used", Counter { n: 0 }).await.unwrap();
+
+        // 이미 있는 이름
+        let e = app.fork("t1", 1, "used", |s| s).await.unwrap_err().to_string();
+        assert!(e.contains("이미 사용"), "{e}");
+        // 없는 step
+        let e = app.fork("t1", 9, "x", |s| s).await.unwrap_err().to_string();
+        assert!(e.contains("step 9"), "{e}");
+        // 없는 thread
+        assert!(app.fork("nope", 1, "x", |s| s).await.is_err());
+        // 끝난 지점(step 3)
+        let e = app.fork("t1", 3, "x", |s| s).await.unwrap_err().to_string();
+        assert!(e.contains("끝난 지점"), "{e}");
+
+        assert!(saver.list("x").await.unwrap().is_empty());
     }
 }

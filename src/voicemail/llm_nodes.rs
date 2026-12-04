@@ -48,6 +48,8 @@ fn parse_json<T: DeserializeOwned>(reply: &str, what: &str) -> std::result::Resu
 fn retry_or_fail(mut s: VoiceMailState, why: String) -> Result<VoiceMailState> {
     if s.parse_failures < MAX_PARSE_RETRIES {
         s.parse_failures += 1;
+        // 이유 글(why)에는 모델 답의 앞부분이 들어 있어서 남기지 않는다. 횟수만 남긴다.
+        tracing::warn!(parse_failures = s.parse_failures, "답을 JSON으로 읽지 못해 다시 시도합니다");
         Ok(s)
     } else {
         Err(format!("{why} (재시도 {MAX_PARSE_RETRIES}번 뒤 실패)").into())
@@ -55,7 +57,7 @@ fn retry_or_fail(mut s: VoiceMailState, why: String) -> Result<VoiceMailState> {
 }
 
 // 파일 확장자로 음성 형식을 정한다.
-fn mime_for(path: &str) -> Result<&'static str> {
+pub(crate) fn mime_for(path: &str) -> Result<&'static str> {
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())

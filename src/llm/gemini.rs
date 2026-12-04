@@ -59,6 +59,7 @@ fn extract_text(resp: &Value) -> Result<String> {
 
 impl Llm for GeminiLlm {
     async fn complete(&self, req: LlmRequest) -> Result<String> {
+        let started = std::time::Instant::now();
         let resp = self
             .client
             .post(format!("{BASE}/{}:generateContent", self.model))
@@ -66,6 +67,13 @@ impl Llm for GeminiLlm {
             .json(&build_body(&req))
             .send()
             .await?;
+        // 모델 이름, 응답 코드, 걸린 시간만 남긴다. 프롬프트, 음성, 답 내용, 키는 남기지 않는다.
+        tracing::info!(
+            model = %self.model,
+            status = resp.status().as_u16(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "모델 응답"
+        );
         extract_text(&check(resp).await?)
     }
 }

@@ -10,6 +10,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 dotenvy = "0.15.7"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json"] }
-minijinja = "3.1.0"
+minijinja = { version = "3.1.0", features = ["serde"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 base64 = "0.23.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

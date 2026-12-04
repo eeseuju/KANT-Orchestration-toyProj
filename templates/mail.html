@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}보낸 메일함 - {{ view.final_mail.subject }}{% endblock %}
+{% block content %}
+<h1>보낸 메일함</h1>
+
+{% if view.status == "done" %}
+<p class="banner sim" role="note"><strong>시뮬레이션:</strong> 이 메일은 실제로 발송되지 않았습니다. 서버 콘솔에 기록만 남겼습니다.</p>
+{% else %}
+<p class="banner warn" role="alert">이 실행은 아직 끝나지 않았습니다(실패했거나 진행 중입니다). 아래는 지금까지 저장된 내용입니다.</p>
+{% endif %}
+
+<article class="card" aria-label="메일 내용">
+    <dl>
+        <dt>받는 사람</dt>
+        <dd>{{ view.final_mail.to_name }}{% if view.final_mail.to_email %} &lt;{{ view.final_mail.to_email }}&gt;{% else
+            %} (이메일 미확정){% endif %}</dd>
+        <dt>제목</dt>
+        <dd>{{ view.final_mail.subject }}</dd>
+    </dl>
+    <div class="body">{{ view.final_mail.body }}</div>
+</article>
+
+{% if view.final_mail.result_message %}
+<p class="banner ok" role="status">{{ view.final_mail.result_message }}</p>
+{% endif %}
+
+<h2>연락처</h2>
+<p>
+    {{ view.contact.name }}
+    {% if view.contact.email %}&lt;{{ view.contact.email }}&gt;{% endif %}
+    —
+    {% if view.contact.action == "existing" %}주소록에 있던 연락처를 사용했습니다.
+    {% elif view.contact.action == "created" %}음성에서 언급된 이메일로 주소록에 새로 등록했습니다.
+    {% else %}아직 확정되지 않았습니다.{% endif %}
+</p>
+
+<h2>검수 이력</h2>
+{% if view.evaluations %}
+<table>
+    <thead>
+        <tr>
+            <th scope="col">회차</th>
+            <th scope="col">점수</th>
+            <th scope="col">피드백</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for e in view.evaluations %}
+        <tr>
+            <td>{{ e.round }}</td>
+            <td>
+                <span
+                    class="{% if e.score >= 4 %}score-good{% elif e.score == 3 %}score-mid{% else %}score-low{% endif %}"
+                    aria-label="5점 만점에 {{ e.score }}점">{% for i in range(e.score) %}★{% endfor %}{% for i in range(5 -
+                    e.score) %}☆{% endfor %}</span>
+                {{ e.score }}점
+            </td>
+            <td>{% if e.feedback %}{{ e.feedback }}{% else %}<span class="muted">(지적 없음)</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+<p class="muted">검수 점수는 4점 이상이면 발송하고, 아니면 보완 후 다시 검수합니다(보완은 최대 2번).</p>
+{% else %}
+<p class="muted">검수 이력이 아직 없습니다.</p>
+{% endif %}
+
+<h2>실행 단계</h2>
+<ol>
+    {% for s in view.steps %}<li>{{ s.node|node_label }} <span class="muted">(단계 {{ s.step }})</span></li>
+    {% endfor %}
+</ol>
+
+<p><a href="/">처음으로</a> · <span class="muted">실행 번호: {{ view.thread_id }}</span></p>
+{% endblock %}

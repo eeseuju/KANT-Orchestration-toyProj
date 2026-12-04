@@ -1,7 +1,7 @@
 use crate::engine::event::Event;
 
 // 노드 이름표
-fn label(node: &str) -> &str {
+pub fn label(node: &str) -> &str {
     match node {
         "process_audio" => "음성 분석",
         "sync_contacts" => "주소록 확인",

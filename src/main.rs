@@ -25,6 +25,7 @@ async fn run() -> Result<()> {
         store: Arc::new(store),
         saver,
         audio_dir: audio_dir.clone(),
+        runs: Default::default(),
     };
 
     // 기본은 내 컴퓨터에서만 접속된다. (인증이 없어서 바깥에 열지 않음)
@@ -38,9 +39,20 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+// 개발자용 기록(tracing)을 터미널에 찍도록 켠다.
+// LOG_LEVEL(error, warn, info, debug, trace)로 단계를 고른다. 없거나 잘못 쓰면 info.
+fn init_logging() {
+    let level = std::env::var("LOG_LEVEL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(tracing::Level::INFO);
+    tracing_subscriber::fmt().with_max_level(level).init();
+}
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
+    init_logging();
     if let Err(e) = run().await {
         println!("에러: {e}");
     }

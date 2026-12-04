@@ -95,6 +95,14 @@ where
     });
 
     g.add_edge("send_email", END);
+
+    // 그림(Mermaid)용: 조건부 엣지가 갈 수 있는 곳
+    g.declare_targets("process_audio", &["process_audio", "sync_contacts"]);
+    g.declare_targets(
+        "critique_draft",
+        &["critique_draft", "refine_draft", "send_email"],
+    );
+    g.declare_targets("refine_draft", &["refine_draft", "critique_draft"]);
     g
 }
 
@@ -404,5 +412,57 @@ mod tests {
         assert_eq!(out.evaluations.len(), 1); // 실패한 시도는 평가 이력에 들어가지 않는다
         assert_eq!(out.evaluations[0].round, 1);
         assert_eq!(out.iteration_count, 0); // 보완은 일어나지 않았다
+    }
+
+    // ---- ----
+
+    #[test]
+    fn the_mermaid_picture_shows_the_loop() {
+        let g = build_graph(
+            Arc::new(MockLlm::new(&[])),
+            Arc::new(MockLlm::new(&[])),
+            Arc::new(MockLlm::new(&[])),
+            Arc::new(Prompts::new().unwrap()),
+            Arc::new(MemoryContacts::new()),
+        );
+        let m = g.to_mermaid();
+        for line in [
+            "__start__([시작]) --> process_audio",
+            "sync_contacts --> critique_draft",
+            "critique_draft -.-> refine_draft",
+            "refine_draft -.-> critique_draft",
+            "send_email --> __end__([끝])",
+        ] {
+            assert!(m.contains(line), "{line}\n{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_travel_reruns_from_a_past_step_with_an_edited_body() {
+        let saver = MemorySaver::new();
+        let graph = app_with(known_store().await, saver.clone(), &[EXTRACT], &[GOOD, GOOD], &[]);
+        let path = temp_audio();
+        let first = graph.invoke("orig", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        // step 2(주소록 확인 직후)로 돌아가 본문을 고치고, 새 갈래로 이어서 실행한다.
+        graph
+            .fork("orig", 2, "alt", |mut s| {
+                s.body = "수정된 본문".into();
+                s
+            })
+            .await
+            .unwrap();
+        let second = graph.resume("alt").await.unwrap();
+
+        assert_eq!(second.body, "수정된 본문");
+        assert_ne!(first.body, second.body); // 원래 실행의 결과는 그대로
+        let alt = saver.list("alt").await.unwrap();
+        assert_eq!(
+            node_names(&alt),
+            ["process_audio", "sync_contacts", "critique_draft", "send_email"]
+        );
+        assert_eq!(alt.last().unwrap().status, Status::Done);
+        assert_eq!(saver.list("orig").await.unwrap().len(), 4);
     }
 }
