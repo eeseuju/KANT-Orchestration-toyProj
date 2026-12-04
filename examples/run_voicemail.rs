@@ -8,6 +8,7 @@ use voice_mail_agent::llm::luna::LunaLlm;
 use voice_mail_agent::prompts::Prompts;
 use voice_mail_agent::voicemail::contacts::PgContacts;
 use voice_mail_agent::voicemail::graph::build_graph;
+use voice_mail_agent::voicemail::progress::describe;
 use voice_mail_agent::voicemail::state::VoiceMailState;
 
 async fn run() -> Result<()> {
@@ -25,7 +26,8 @@ async fn run() -> Result<()> {
         Arc::new(Prompts::new()?),
         Arc::new(PgContacts::connect(&url).await?),
     )
-    .compile(saver.clone())?;
+    .compile(saver.clone())?
+    .with_on_event(|e| println!("[진행] {}", describe(e)));
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let thread_id = format!("run-{nanos}");

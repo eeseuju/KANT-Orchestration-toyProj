@@ -156,4 +156,29 @@ mod tests {
         assert_eq!(out.recipient_email.as_deref(), Some("kim@example.com"));
         assert_eq!(saver.list("t2").await.unwrap().len(), 4);
     }
+
+    #[tokio::test]
+    async fn progress_messages_tell_the_user_what_happens() {
+        use crate::voicemail::progress::describe;
+        use std::sync::Mutex;
+
+        let store = MemoryContacts::new();
+        let path = temp_audio();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let graph = app(store, MemorySaver::new())
+            .with_on_event(move |e| sink.lock().unwrap().push(describe(e)));
+
+        // 주소록이 비어 있어서 sync_contacts에서 실패한다.
+        assert!(graph.invoke("t3", input(path.clone())).await.is_err());
+        std::fs::remove_file(path).ok();
+
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "음성 분석 중...");
+        assert_eq!(lines[1], "음성 분석 완료");
+        assert_eq!(lines[2], "주소록 확인 중...");
+        assert!(lines[3].starts_with("주소록 확인 실패: "));
+        assert!(lines[3].contains("김대리")); // 사용자가 원인을 알 수 있다
+    }
 }

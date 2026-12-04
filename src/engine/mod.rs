@@ -1,4 +1,5 @@
 pub mod checkpoint;
+pub mod event;
 pub mod graph;
 pub mod postgres;
 
