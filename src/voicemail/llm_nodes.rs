@@ -10,6 +10,9 @@ use std::path::Path;
 // 요청 전체가 20MB를 넘으면 안 되기 때문에 base64 기준으로 원본은 14MB까지만 받는다.
 const MAX_AUDIO_BYTES: usize = 14 * 1024 * 1024;
 
+// 모델 답을 JSON으로 읽지 못했을 때 같은 노드를 다시 실행하는 최대 횟수
+pub const MAX_PARSE_RETRIES: u8 = 1;
+
 // 모델이 반환하는 JSON 모양
 #[derive(Deserialize)]
 struct Extracted {
@@ -33,11 +36,22 @@ struct Refined {
 }
 
 // 모델의 응답을 구조체로 읽는다. 실패하면 답의 앞 부분을 에러에 담는다.
-fn parse_json<T: DeserializeOwned>(reply: &str, what: &str) -> Result<T> {
+fn parse_json<T: DeserializeOwned>(reply: &str, what: &str) -> std::result::Result<T, String> {
     serde_json::from_str(reply).map_err(|e| {
         let head: String = reply.chars().take(200).collect();
-        format!("{what} 답을 JSON으로 읽지 못했습니다.: {e} / {head}").into()
+        format!("{what} 답을 JSON으로 읽지 못했습니다.: {e} / {head}")
     })
+}
+
+// JSON 읽기에 실패했을 때: 아직 재시도 횟수가 남았다면 횟수만 올리고 Ok 반환
+// 횟수를 다 썼으면 에러로 종료
+fn retry_or_fail(mut s: VoiceMailState, why: String) -> Result<VoiceMailState> {
+    if s.parse_failures < MAX_PARSE_RETRIES {
+        s.parse_failures += 1;
+        Ok(s)
+    } else {
+        Err(format!("{why} (재시도 {MAX_PARSE_RETRIES}번 뒤 실패)").into())
+    }
 }
 
 // 파일 확장자로 음성 형식을 정한다.
@@ -91,12 +105,16 @@ pub async fn process_audio<L: Llm>(
             data,
         }),
     };
-    let e: Extracted = parse_json(&llm.complete(req).await?, "음성 추출")?;
+    let e: Extracted = match parse_json(&llm.complete(req).await?, "음성 추출") {
+        Ok(e) => e,
+        Err(why) => return retry_or_fail(s, why),
+    };
 
     if e.body.trim().is_empty() {
         return Err("추출한 메일 본문이 비어 있습니다.".into());
     }
 
+    s.parse_failures = 0;
     s.transcript = e.transcript;
     s.recipient_name = e.recipient_name;
     s.mentioned_email = e.mentioned_email;
@@ -120,11 +138,15 @@ pub async fn critique_draft<L: Llm>(
             body => &s.body,
         },
     )?;
-    let c: Critique = parse_json(&llm.complete(LlmRequest::text(prompt)).await?, "검수")?;
+    let c: Critique = match parse_json(&llm.complete(LlmRequest::text(prompt)).await?, "검수") {
+        Ok(c) => c,
+        Err(why) => return retry_or_fail(s, why),
+    };
     if !(1..=5).contains(&c.score) {
         return Err(format!("검수 점수가 1~5 범위를 벗어났습니다.: {}", c.score).into());
     }
 
+    s.parse_failures = 0;
     s.evaluations.push(Evaluation {
         round: s.iteration_count + 1,
         score: c.score,
@@ -152,11 +174,15 @@ pub async fn refine_draft<L: Llm>(
         },
     )?;
 
-    let r: Refined = parse_json(&llm.complete(LlmRequest::text(prompt)).await?, "보완")?;
+    let r: Refined = match parse_json(&llm.complete(LlmRequest::text(prompt)).await?, "보완") {
+        Ok(r) => r,
+        Err(why) => return retry_or_fail(s, why),
+    };
     if r.body.trim().is_empty() {
         return Err("보완할 메일 본문이 비어 있습니다.".into());
     }
 
+    s.parse_failures = 0;
     s.subject = r.subject;
     s.body = r.body;
     s.iteration_count += 1;
@@ -244,18 +270,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_audio_bad_json_is_an_error() {
+    async fn process_audio_bad_json_asks_for_retry() {
         let llm = MockLlm::new(&["JSON이 아닙니다"]);
         let path = temp_audio("mp3");
         let s = VoiceMailState {
             audio_path: path.clone(),
             ..Default::default()
         };
+        let out = process_audio(&llm, &Prompts::new().unwrap(), s)
+            .await
+            .unwrap();
+        std::fs::remove_file(path).ok();
+        assert_eq!(out.parse_failures, 1);
+        assert_eq!(out.recipient_name, ""); // 상태는 채워지지 않았다
+    }
+
+    #[tokio::test]
+    async fn process_audio_bad_json_after_retries_is_an_error() {
+        let llm = MockLlm::new(&["JSON이 아닙니다"]);
+        let path = temp_audio("mp3");
+        let s = VoiceMailState {
+            audio_path: path.clone(),
+            parse_failures: MAX_PARSE_RETRIES, // 재시도를 이미 다 썼다
+            ..Default::default()
+        };
         let err = process_audio(&llm, &Prompts::new().unwrap(), s)
             .await
             .unwrap_err();
         std::fs::remove_file(path).ok();
-        assert!(err.to_string().contains("JSON"));
+        let msg = err.to_string();
+        assert!(msg.contains("JSON") && msg.contains("재시도"));
+    }
+
+    #[tokio::test]
+    async fn success_resets_parse_failures() {
+        let llm = MockLlm::new(&[EXTRACT]);
+        let path = temp_audio("wav");
+        let s = VoiceMailState {
+            audio_path: path.clone(),
+            parse_failures: 1,
+            ..Default::default()
+        };
+        let out = process_audio(&llm, &Prompts::new().unwrap(), s)
+            .await
+            .unwrap();
+        std::fs::remove_file(path).ok();
+        assert_eq!(out.parse_failures, 0);
+        assert_eq!(out.recipient_name, "김대리");
+    }
+
+    #[tokio::test]
+    async fn critique_bad_json_asks_for_retry_and_keeps_history() {
+        let llm = MockLlm::new(&["점수는 4점입니다"]);
+        let out = critique_draft(&llm, &Prompts::new().unwrap(), draft())
+            .await
+            .unwrap();
+        assert_eq!(out.parse_failures, 1);
+        assert!(out.evaluations.is_empty());
+        assert_eq!(out.quality_score, None);
+    }
+
+    #[tokio::test]
+    async fn critique_bad_json_after_retries_is_an_error() {
+        let llm = MockLlm::new(&["점수는 4점입니다"]);
+        let s = VoiceMailState {
+            parse_failures: MAX_PARSE_RETRIES,
+            ..draft()
+        };
+        assert!(
+            critique_draft(&llm, &Prompts::new().unwrap(), s)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn refine_bad_json_asks_for_retry_without_counting_a_round() {
+        let llm = MockLlm::new(&["```json 으로 감싼 답"]);
+        let out = refine_draft(&llm, &Prompts::new().unwrap(), draft())
+            .await
+            .unwrap();
+        assert_eq!(out.parse_failures, 1);
+        assert_eq!(out.iteration_count, 0); // 보완 횟수는 늘지 않는다
+        assert_eq!(out.body, "내일 3시 회의 가능하신지요."); // 본문도 그대로다
+    }
+
+    #[tokio::test]
+    async fn refine_success_resets_parse_failures() {
+        let llm = MockLlm::new(&[r#"{"subject":"s","body":"b"}"#]);
+        let s = VoiceMailState {
+            parse_failures: 1,
+            ..draft()
+        };
+        let out = refine_draft(&llm, &Prompts::new().unwrap(), s)
+            .await
+            .unwrap();
+        assert_eq!(out.parse_failures, 0);
+        assert_eq!(out.iteration_count, 1);
     }
 
     #[tokio::test]

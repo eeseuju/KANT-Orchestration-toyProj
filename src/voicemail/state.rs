@@ -25,6 +25,7 @@ pub struct VoiceMailState {
     pub feedback: String,
     pub evaluations: Vec<Evaluation>,
     pub iteration_count: u8,
+    pub parse_failures: u8,
     pub result_message: String,
 }
 
