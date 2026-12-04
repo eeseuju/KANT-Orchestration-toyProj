@@ -17,9 +17,6 @@ pub struct StateGraph<S: State> {
     nodes: HashMap<String, NodeFn<S>>,
     routers: HashMap<String, RouterFn<S>>,
     entry: Option<String>,
-    // 그림(Mermaid)용 기록. 실행에는 쓰이지 않는다.
-    edges: Vec<(String, String)>,    // add_edge로 이은 길 (실선)
-    possible: Vec<(String, String)>, // 조건부 엣지가 갈 수 있다고 알려 준 곳 (점선)
 }
 
 impl<S: State> StateGraph<S> {
@@ -28,8 +25,6 @@ impl<S: State> StateGraph<S> {
             nodes: HashMap::new(),
             routers: HashMap::new(),
             entry: None,
-            edges: Vec::new(),
-            possible: Vec::new(),
         }
     }
 
@@ -52,7 +47,6 @@ impl<S: State> StateGraph<S> {
         };
         self.routers
             .insert(from.to_string(), Arc::new(move |_| next.clone()));
-        self.edges.push((from.to_string(), to.to_string()));
     }
 
     // from 다음엔 상태를 보고 router가 정한 곳으로 간다.
@@ -65,37 +59,6 @@ impl<S: State> StateGraph<S> {
 
     pub fn set_entry_point(&mut self, name: &str) {
         self.entry = Some(name.to_string());
-    }
-
-    // 조건부 엣지는 함수라서 어디로 갈 수 있는지 밖에서 알 수 없다.
-    // 그림에 점선으로 그리려고 갈 수 있는 곳을 직접 알려 준다. (END도 쓸 수 있다.)
-    // shortcut: 라우터 코드와 이 목록이 맞는지는 사람이 맞춘다. compile은 없는 노드 이름만 잡는다.
-    pub fn declare_targets(&mut self, from: &str, targets: &[&str]) {
-        for to in targets {
-            self.possible.push((from.to_string(), to.to_string()));
-        }
-    }
-
-    // Mermaid 흐름도 글을 만든다. 실선은 항상 가는 길, 점선은 조건에 따라 가는 길이다.
-    pub fn to_mermaid(&self) -> String {
-        let name = |n: &str| {
-            if n == END {
-                "__end__([끝])".to_string()
-            } else {
-                n.to_string()
-            }
-        };
-        let mut out = String::from("flowchart TD\n");
-        if let Some(entry) = &self.entry {
-            out += &format!("    __start__([시작]) --> {entry}\n");
-        }
-        for (from, to) in &self.edges {
-            out += &format!("    {from} --> {}\n", name(to));
-        }
-        for (from, to) in &self.possible {
-            out += &format!("    {from} -.-> {}\n", name(to));
-        }
-        out
     }
 
     // 그래프를 검사하고 실행 가능한 형태로 만든다.
@@ -116,15 +79,6 @@ impl<S: State> StateGraph<S> {
         for from in self.routers.keys() {
             if !self.nodes.contains_key(from) {
                 return Err(format!("엣지의 출발 노드 '{from}'가 없습니다").into());
-            }
-        }
-        // 점선 도착지가 실제 노드(또는 END)인지 검사
-        for (from, to) in &self.possible {
-            if !self.nodes.contains_key(from) {
-                return Err(format!("declare_targets의 출발 노드 '{from}'가 없습니다").into());
-            }
-            if to != END && !self.nodes.contains_key(to) {
-                return Err(format!("declare_targets의 도착 노드 '{to}'가 없습니다").into());
             }
         }
         Ok(CompiledGraph {
@@ -512,53 +466,6 @@ mod tests {
                 limit: 2,
             })
         );
-    }
-
-    // ---- Mermaid ----
-
-    #[test]
-    fn mermaid_draws_solid_and_dotted_edges() {
-        let mut g = StateGraph::<Counter>::new();
-        g.add_node("a", inc);
-        g.add_node("b", inc);
-        g.set_entry_point("a");
-        g.add_edge("a", "b");
-        g.add_conditional_edges("b", loop_until_3);
-        g.declare_targets("b", &["a", END]);
-
-        let want = "flowchart TD\n\
-                    \x20   __start__([시작]) --> a\n\
-                    \x20   a --> b\n\
-                    \x20   b -.-> a\n\
-                    \x20   b -.-> __end__([끝])\n";
-        assert_eq!(g.to_mermaid(), want);
-    }
-
-    #[test]
-    fn mermaid_draws_end_for_add_edge_to_end() {
-        let mut g = StateGraph::<Counter>::new();
-        g.add_node("a", inc);
-        g.set_entry_point("a");
-        g.add_edge("a", END);
-        assert!(g.to_mermaid().contains("    a --> __end__([끝])\n"));
-    }
-
-    #[test]
-    fn compile_rejects_declared_target_that_does_not_exist() {
-        let mut g = graph(loop_until_3);
-        g.declare_targets("inc", &["oops"]);
-        let err = g.compile(MemorySaver::new()).err().unwrap().to_string();
-        assert!(err.contains("oops"), "{err}");
-
-        let mut g = graph(loop_until_3);
-        g.declare_targets("ghost", &["inc"]);
-        let err = g.compile(MemorySaver::new()).err().unwrap().to_string();
-        assert!(err.contains("ghost"), "{err}");
-
-        // END와 실제 노드는 통과한다.
-        let mut g = graph(loop_until_3);
-        g.declare_targets("inc", &["inc", END]);
-        assert!(g.compile(MemorySaver::new()).is_ok());
     }
 
     // ---- 타임트래블 ----

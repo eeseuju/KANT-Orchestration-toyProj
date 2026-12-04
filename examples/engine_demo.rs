@@ -1,4 +1,4 @@
-// Mermaid 그림, 타임트래블, tracing 기록을 한 번에 보는 데모. (모델은 mock이라 할당량을 쓰지 않는다.)
+// 타임트래블과 tracing 기록을 한 번에 보는 데모. (모델은 mock이라 할당량을 쓰지 않는다.)
 // 실행: cargo run --example engine_demo
 use std::sync::Arc;
 use voice_mail_agent::engine::Result;
@@ -22,24 +22,20 @@ async fn run() -> Result<()> {
     store.add("김대리", "kim@example.com").await?;
     let saver = MemorySaver::new();
 
-    let g = build_graph(
+    let graph = build_graph(
         Arc::new(MockLlm::new(&[EXTRACT])),
         Arc::new(MockLlm::new(&[GOOD, GOOD])), // 처음 실행과 되돌아간 실행, 두 번 검수한다.
         Arc::new(MockLlm::new(&[])),
         Arc::new(Prompts::new()?),
         Arc::new(store),
-    );
-
-    println!("===== 1. Mermaid 그림 =====");
-    println!("{}", g.to_mermaid());
-
-    let graph = g.compile(saver.clone())?;
+    )
+    .compile(saver.clone())?;
 
     // 음성 파일은 mock이 읽지 않지만, 노드가 파일을 읽으므로 빈 파일을 하나 만든다.
     let path = std::env::temp_dir().join("engine-demo.wav");
     std::fs::write(&path, [0u8; 16])?;
 
-    println!("===== 2. 처음 실행 (thread_id: orig) =====");
+    println!("===== 1. 처음 실행 (thread_id: orig) =====");
     let first = graph
         .invoke(
             "orig",
@@ -52,7 +48,7 @@ async fn run() -> Result<()> {
         .await?;
     std::fs::remove_file(&path).ok();
 
-    println!("===== 3. 타임트래블: orig의 step 2로 돌아가 본문을 고치고 alt로 이어서 실행 =====");
+    println!("===== 2. 타임트래블: orig의 step 2로 돌아가 본문을 고치고 alt로 이어서 실행 =====");
     graph
         .fork("orig", 2, "alt", |mut s| {
             s.body = "(수정) 내일 3시 회의는 취소합니다.".into();
@@ -61,7 +57,7 @@ async fn run() -> Result<()> {
         .await?;
     let second = graph.resume("alt").await?;
 
-    println!("===== 4. 결과 비교 =====");
+    println!("===== 3. 결과 비교 =====");
     for (name, out) in [("orig", &first), ("alt", &second)] {
         let steps = saver.list(name).await?;
         let nodes: Vec<&str> = steps.iter().map(|c| c.node.as_str()).collect();

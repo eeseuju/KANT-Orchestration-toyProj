@@ -96,13 +96,6 @@ where
 
     g.add_edge("send_email", END);
 
-    // 그림(Mermaid)용: 조건부 엣지가 갈 수 있는 곳
-    g.declare_targets("process_audio", &["process_audio", "sync_contacts"]);
-    g.declare_targets(
-        "critique_draft",
-        &["critique_draft", "refine_draft", "send_email"],
-    );
-    g.declare_targets("refine_draft", &["refine_draft", "critique_draft"]);
     g
 }
 
@@ -412,29 +405,6 @@ mod tests {
         assert_eq!(out.evaluations.len(), 1); // 실패한 시도는 평가 이력에 들어가지 않는다
         assert_eq!(out.evaluations[0].round, 1);
         assert_eq!(out.iteration_count, 0); // 보완은 일어나지 않았다
-    }
-
-    // ---- ----
-
-    #[test]
-    fn the_mermaid_picture_shows_the_loop() {
-        let g = build_graph(
-            Arc::new(MockLlm::new(&[])),
-            Arc::new(MockLlm::new(&[])),
-            Arc::new(MockLlm::new(&[])),
-            Arc::new(Prompts::new().unwrap()),
-            Arc::new(MemoryContacts::new()),
-        );
-        let m = g.to_mermaid();
-        for line in [
-            "__start__([시작]) --> process_audio",
-            "sync_contacts --> critique_draft",
-            "critique_draft -.-> refine_draft",
-            "refine_draft -.-> critique_draft",
-            "send_email --> __end__([끝])",
-        ] {
-            assert!(m.contains(line), "{line}\n{m}");
-        }
     }
 
     #[tokio::test]
