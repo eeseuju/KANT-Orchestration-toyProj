@@ -1,6 +1,6 @@
 use super::contacts::ContactStore;
 use super::llm_nodes::{critique_draft, process_audio, refine_draft};
-use super::nodes::sync_contacts;
+use super::nodes::{approve_mail, sync_contacts};
 use super::send_email::send_email;
 use super::state::VoiceMailState;
 use crate::engine::Next;
@@ -24,21 +24,43 @@ fn retry_or(s: &VoiceMailState, this: &str, next: &str) -> Next {
     }
 }
 
-// 읽기 실패 -> 다시 검수 / 점수 4 이상 또는 보완 2회 -> 발송 / 그 외 -> 보완
+// 읽기 실패 -> 다시 검수 / 점수 4 이상 또는 보완 2회 -> 발송 전 승인 / 그 외 -> 보완
 fn after_critique(s: &VoiceMailState) -> Next {
     if s.parse_failures > 0 {
         return Next::Node("critique_draft".to_string());
     }
     if s.quality_score.unwrap_or(0) >= PASS_SCORE || s.iteration_count >= MAX_REFINES {
-        Next::Node("send_email".to_string())
+        Next::Node("approve_mail".to_string())
     } else {
         Next::Node("refine_draft".to_string())
     }
 }
 
+// HITL 필요 시 멈추고 (같은 노드를 다시 실행해야 하므로) 없으면 검수로 이동
+fn after_sync(s: &VoiceMailState) -> Next {
+    if s.ask.is_some() {
+        Next::Pause
+    } else if s.discarded {
+        Next::End
+    } else {
+        Next::Node("critique_draft".to_string())
+    }
+}
+
+// HITL 처리 결과
+fn after_approval(s: &VoiceMailState) -> Next {
+    if s.ask.is_some() {
+        Next::Pause
+    } else if s.discarded {
+        Next::End
+    } else {
+        Next::Node("send_email".to_string())
+    }
+}
+
 // 노드 연결
-// process_audio → sync_contacts → critique_draft ─(통과)→ send_email → END
-//                                      ↑   └(미달)→ refine_draft ─┘
+// process_audio → sync_contacts → critique_draft ─(통과)→ approve_mail → send_email → END
+//   (사람에게 묻고 멈춤 ↺)             ↑   └(미달)→ refine_draft ─┘   (사람에게 묻고 멈춤 ↺, 폐기하면 END)
 pub fn build_graph<A, T, C>(
     audio: Arc<A>,
     critique: Arc<T>,
@@ -78,6 +100,8 @@ where
         async move { refine_draft(&*llm, &p, s).await }
     });
 
+    g.add_node("approve_mail", approve_mail);
+
     g.add_node("send_email", send_email);
 
     g.set_entry_point("process_audio");
@@ -85,14 +109,16 @@ where
     g.add_conditional_edges("process_audio", |s| {
         retry_or(s, "process_audio", "sync_contacts")
     });
-    
-    g.add_edge("sync_contacts", "critique_draft");
+
+    g.add_conditional_edges("sync_contacts", after_sync);
 
     g.add_conditional_edges("critique_draft", after_critique);
     
     g.add_conditional_edges("refine_draft", |s| {
         retry_or(s, "refine_draft", "critique_draft")
     });
+
+    g.add_conditional_edges("approve_mail", after_approval);
 
     g.add_edge("send_email", END);
 
@@ -103,9 +129,11 @@ where
 mod tests {
     use super::*;
     use crate::engine::Status;
-    use crate::engine::checkpoint::{Checkpointer, MemorySaver};
+    use crate::engine::checkpoint::{Checkpoint, Checkpointer, MemorySaver};
+    use crate::engine::graph::CompiledGraph;
     use crate::llm::mock::MockLlm;
     use crate::voicemail::contacts::MemoryContacts;
+    use crate::voicemail::state::{Answer, Ask};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const EXTRACT: &str = r#"{"transcript":"내일 3시 회의 확인","recipient_name":"김대리","mentioned_email":null,"subject":"회의 확인","body":"내일 3시 회의 가능하신지요."}"#;
@@ -129,13 +157,15 @@ mod tests {
         }
     }
 
+    type App = CompiledGraph<VoiceMailState, MemorySaver>;
+
     fn app_with(
         store: MemoryContacts,
         saver: MemorySaver,
         audio: &[&str],
         critique: &[&str],
         refine: &[&str],
-    ) -> crate::engine::graph::CompiledGraph<VoiceMailState, MemorySaver> {
+    ) -> App {
         build_graph(
             Arc::new(MockLlm::new(audio)),
             Arc::new(MockLlm::new(critique)),
@@ -147,10 +177,7 @@ mod tests {
         .unwrap()
     }
 
-    fn app(
-        store: MemoryContacts,
-        saver: MemorySaver,
-    ) -> crate::engine::graph::CompiledGraph<VoiceMailState, MemorySaver> {
+    fn app(store: MemoryContacts, saver: MemorySaver) -> App {
         app_with(store, saver, &[EXTRACT], &[GOOD], &[])
     }
 
@@ -161,6 +188,22 @@ mod tests {
         let store = MemoryContacts::new();
         store.add("김대리", "kim@example.com").await.unwrap();
         store
+    }
+
+    // 사람의 답을 넣고 재개한다. (서버의 resume이 하는 일)
+    async fn answer(graph: &App, thread_id: &str, a: Answer) -> VoiceMailState {
+        graph
+            .resume_with(thread_id, move |mut s| {
+                s.answer = Some(a);
+                s
+            })
+            .await
+            .unwrap()
+    }
+
+    // 발송 승인 단계에서 멈춘 실행을 승인해서 끝까지 보낸다.
+    async fn approve(graph: &App, thread_id: &str) -> VoiceMailState {
+        answer(graph, thread_id, Answer::Approve).await
     }
 
     // 분기 규칙 표 테스트
@@ -176,11 +219,11 @@ mod tests {
         };
         let to = |name: &str| Next::Node(name.to_string());
 
-        assert_eq!(go(Some(4), 0, 0), to("send_email")); // 4점이면 통과
-        assert_eq!(go(Some(5), 0, 0), to("send_email"));
+        assert_eq!(go(Some(4), 0, 0), to("approve_mail")); // 4점이면 통과 (발송 전 승인으로)
+        assert_eq!(go(Some(5), 0, 0), to("approve_mail"));
         assert_eq!(go(Some(3), 0, 0), to("refine_draft")); // 3점이면 보완
         assert_eq!(go(Some(1), 1, 0), to("refine_draft"));
-        assert_eq!(go(Some(3), 2, 0), to("send_email")); // 보완 2번 했으면 점수와 상관없이 발송
+        assert_eq!(go(Some(3), 2, 0), to("approve_mail")); // 보완 2번 했으면 점수와 상관없이 승인 단계로
         assert_eq!(go(None, 0, 0), to("refine_draft")); // 점수가 없으면 미달로 본다
         assert_eq!(go(Some(5), 0, 1), to("critique_draft")); // 읽기 실패가 먼저다 (점수는 지난 라운드 것)
     }
@@ -202,56 +245,244 @@ mod tests {
         );
     }
 
+    // 멈춤 규칙 표 테스트
+    #[test]
+    fn pause_rules_follow_the_question_and_the_discard_flag() {
+        let ask = |a: Option<Ask>, discarded: bool| VoiceMailState {
+            ask: a,
+            discarded,
+            ..Default::default()
+        };
+        let to = |name: &str| Next::Node(name.to_string());
+
+        assert_eq!(after_sync(&ask(None, false)), to("critique_draft"));
+        assert_eq!(after_sync(&ask(Some(Ask::EnterEmail), false)), Next::Pause);
+        let confirm = Ask::ConfirmContact { email: "p@example.com".into() };
+        assert_eq!(after_sync(&ask(Some(confirm), false)), Next::Pause);
+        assert_eq!(after_sync(&ask(None, true)), Next::End); // 저장을 거절했으면 검수 없이 끝낸다
+
+        assert_eq!(after_approval(&ask(None, false)), to("send_email"));
+        assert_eq!(after_approval(&ask(Some(Ask::ApproveMail), false)), Next::Pause);
+        assert_eq!(after_approval(&ask(None, true)), Next::End); // 폐기하면 발송하지 않고 끝낸다
+        assert_eq!(after_approval(&ask(Some(Ask::ApproveMail), true)), Next::Pause); // 물을 것이 먼저다
+    }
+
     #[tokio::test]
-    async fn runs_all_nodes_in_order() {
-        let store = MemoryContacts::new();
-        store.add("김대리", "kim@example.com").await.unwrap();
+    async fn runs_until_the_approval_then_sends_after_approve() {
         let saver = MemorySaver::new();
         let path = temp_audio();
+        let graph = app(known_store().await, saver.clone());
 
-        let out = app(store, saver.clone())
-            .invoke("t1", input(path.clone()))
-            .await
-            .unwrap();
+        // 승인 단계에서 멈춘다. 아직 발송하지 않았다.
+        let out = graph.invoke("t1", input(path.clone())).await.unwrap();
         std::fs::remove_file(path).ok();
-
         assert_eq!(out.recipient_email.as_deref(), Some("kim@example.com"));
         assert_eq!(out.quality_score, Some(5));
-        assert!(out.result_message.contains("발송 완료"));
-
+        assert_eq!(out.ask, Some(Ask::ApproveMail));
+        assert_eq!(out.result_message, ""); // 발송 전
         let cps = saver.list("t1").await.unwrap();
-        let nodes: Vec<&str> = cps.iter().map(|c| c.node.as_str()).collect();
         assert_eq!(
-            nodes,
+            node_names(&cps),
+            ["process_audio", "sync_contacts", "critique_draft", "approve_mail"]
+        );
+        assert_eq!(cps[3].status, Status::Waiting);
+        assert_eq!(cps[3].next_node.as_deref(), Some("approve_mail")); // 재개하면 같은 노드가 다시 실행된다
+
+        // 승인하면 발송하고 끝난다.
+        let out = approve(&graph, "t1").await;
+        assert!(out.result_message.contains("발송 완료"));
+        assert_eq!(out.ask, None);
+        let cps = saver.list("t1").await.unwrap();
+        assert_eq!(
+            node_names(&cps),
             [
                 "process_audio",
                 "sync_contacts",
                 "critique_draft",
+                "approve_mail",
+                "approve_mail", // 재개해서 다시 실행한 기록
                 "send_email"
             ]
         );
-        assert_eq!(cps[3].status, Status::Done);
+        assert_eq!(cps[5].status, Status::Done);
     }
 
     #[tokio::test]
-    async fn stops_at_unknown_contact_then_resumes_after_it_is_added() {
+    async fn edit_sends_the_edited_mail() {
+        let path = temp_audio();
+        let graph = app(known_store().await, MemorySaver::new());
+        graph.invoke("e1", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        let edit = Answer::Edit {
+            subject: "회의 취소".into(),
+            body: "내일 회의는 취소합니다.".into(),
+        };
+        let out = answer(&graph, "e1", edit).await;
+        assert_eq!(out.subject, "회의 취소");
+        assert_eq!(out.body, "내일 회의는 취소합니다.");
+        assert!(out.result_message.contains("발송 완료"));
+    }
+
+    #[tokio::test]
+    async fn discard_ends_without_sending() {
+        let saver = MemorySaver::new();
+        let path = temp_audio();
+        let graph = app(known_store().await, saver.clone());
+        graph.invoke("d1", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        let out = answer(&graph, "d1", Answer::Discard).await;
+        assert!(out.discarded);
+        assert!(out.result_message.contains("폐기"));
+
+        let cps = saver.list("d1").await.unwrap();
+        assert!(!node_names(&cps).contains(&"send_email")); // 발송 노드는 실행되지 않았다
+        assert_eq!(cps.last().unwrap().status, Status::Done);
+        assert_eq!(cps.last().unwrap().next_node, None);
+    }
+
+    #[tokio::test]
+    async fn unknown_contact_pauses_then_the_entered_email_registers_it() {
         let store = MemoryContacts::new();
         let saver = MemorySaver::new();
         let path = temp_audio();
         let graph = app(store.clone(), saver.clone());
 
-        // 주소록에 김대리가 없고 음성에도 이메일이 없어서 sync_contacts에서 멈춘다.
-        assert!(graph.invoke("t2", input(path.clone())).await.is_err());
-        let cps = saver.list("t2").await.unwrap();
-        assert_eq!(cps.len(), 1); // process_audio까지는 저장됐다
-        assert_eq!(cps[0].next_node.as_deref(), Some("sync_contacts"));
-
-        // 연락처를 넣고 이어서 실행하면, 음성 처리는 다시 하지 않고 sync_contacts부터 간다.
-        store.add("김대리", "kim@example.com").await.unwrap();
-        let out = graph.resume("t2").await.unwrap();
+        // 주소록에 김대리가 없고 음성에도 이메일이 없어서 sync_contacts에서 사람에게 묻는다. (에러가 아니다)
+        let out = graph.invoke("t2", input(path.clone())).await.unwrap();
         std::fs::remove_file(path).ok();
+        assert_eq!(out.ask, Some(Ask::EnterEmail));
+        let cps = saver.list("t2").await.unwrap();
+        assert_eq!(node_names(&cps), ["process_audio", "sync_contacts"]);
+        assert_eq!(cps[1].status, Status::Waiting);
+        assert!(store.find_by_name("김대리").await.unwrap().is_empty()); // 아직 등록 전
+
+        // 이메일을 알려 주면 등록하고 이어서 간다. 음성 처리는 다시 하지 않는다.
+        let out = answer(&graph, "t2", Answer::EnterEmail { email: "kim@example.com".into() }).await;
         assert_eq!(out.recipient_email.as_deref(), Some("kim@example.com"));
-        assert_eq!(saver.list("t2").await.unwrap().len(), 4);
+        assert_eq!(out.contact_action.as_deref(), Some("created"));
+        assert_eq!(out.ask, Some(Ask::ApproveMail)); // 다음 멈춤은 발송 승인
+        assert_eq!(store.find_by_name("김대리").await.unwrap().len(), 1);
+        assert_eq!(saver.list("t2").await.unwrap().len(), 5);
+    }
+
+    // 음성에서 이메일을 들은 경우(주소록에는 없는 이름)
+    const EXTRACT_WITH_EMAIL: &str = r#"{"transcript":"박과장에게 메일, park@example.com","recipient_name":"박과장","mentioned_email":"park@example.com","subject":"회의 확인","body":"내일 3시 회의 가능하신지요."}"#;
+
+    fn confirm_app(store: MemoryContacts, saver: MemorySaver) -> App {
+        app_with(store, saver, &[EXTRACT_WITH_EMAIL], &[GOOD], &[])
+    }
+
+    #[tokio::test]
+    async fn heard_email_pauses_for_confirmation_then_approve_saves_and_continues() {
+        let store = MemoryContacts::new();
+        let saver = MemorySaver::new();
+        let path = temp_audio();
+        let graph = confirm_app(store.clone(), saver.clone());
+
+        let out = graph.invoke("c1", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+        assert_eq!(out.ask, Some(Ask::ConfirmContact { email: "park@example.com".into() }));
+        assert!(store.find_by_name("박과장").await.unwrap().is_empty()); // 승인 전에는 저장하지 않는다
+        let cps = saver.list("c1").await.unwrap();
+        assert_eq!(node_names(&cps), ["process_audio", "sync_contacts"]);
+        assert_eq!(cps[1].status, Status::Waiting);
+
+        let out = answer(&graph, "c1", Answer::Approve).await;
+        assert_eq!(out.contact_action.as_deref(), Some("created"));
+        assert_eq!(out.ask, Some(Ask::ApproveMail)); // 다음 멈춤은 발송 승인
+        assert_eq!(store.find_by_name("박과장").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discarding_the_new_contact_ends_the_run_before_the_review() {
+        let store = MemoryContacts::new();
+        let saver = MemorySaver::new();
+        let path = temp_audio();
+        let graph = confirm_app(store.clone(), saver.clone());
+        graph.invoke("c2", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        let out = answer(&graph, "c2", Answer::Discard).await;
+        assert!(out.discarded);
+        assert!(store.find_by_name("박과장").await.unwrap().is_empty());
+        let cps = saver.list("c2").await.unwrap();
+        let names = node_names(&cps);
+        assert!(!names.contains(&"critique_draft") && !names.contains(&"send_email"));
+        assert_eq!(cps.last().unwrap().status, Status::Done);
+        assert_eq!(cps.last().unwrap().next_node, None);
+    }
+
+    #[tokio::test]
+    async fn correcting_the_heard_email_saves_the_corrected_one() {
+        let store = MemoryContacts::new();
+        let path = temp_audio();
+        let graph = confirm_app(store.clone(), MemorySaver::new());
+        graph.invoke("c3", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        let fixed = Answer::EnterEmail { email: "park2@example.com".into() };
+        let out = answer(&graph, "c3", fixed).await;
+        assert_eq!(out.recipient_email.as_deref(), Some("park2@example.com"));
+        let saved = store.find_by_name("박과장").await.unwrap();
+        assert_eq!((saved.len(), saved[0].email.as_str()), (1, "park2@example.com"));
+    }
+
+    #[tokio::test]
+    async fn resume_without_an_answer_after_the_contact_was_added_just_continues() {
+        let store = MemoryContacts::new();
+        let saver = MemorySaver::new();
+        let path = temp_audio();
+        let graph = app(store.clone(), saver.clone());
+        graph.invoke("t4", input(path.clone())).await.unwrap(); // sync_contacts에서 멈춤
+        std::fs::remove_file(path).ok();
+
+        store.add("김대리", "kim@example.com").await.unwrap(); // 사람이 밖에서 연락처를 넣었다
+        let out = graph.resume("t4").await.unwrap(); // 답 없이 재개: 다시 찾아서 이어간다
+        assert_eq!(out.recipient_email.as_deref(), Some("kim@example.com"));
+        assert_eq!(out.ask, Some(Ask::ApproveMail));
+    }
+
+    #[tokio::test]
+    async fn two_people_with_the_same_name_pause_and_the_pick_decides() {
+        let store = MemoryContacts::new();
+        store.add("김대리", "a@example.com").await.unwrap();
+        let b = store.add("김대리", "b@example.com").await.unwrap();
+        let path = temp_audio();
+        let graph = app(store, MemorySaver::new());
+
+        let out = graph.invoke("t5", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+        match out.ask {
+            Some(Ask::ChooseContact { ref candidates }) => assert_eq!(candidates.len(), 2),
+            ref other => panic!("{other:?}"),
+        }
+        let out = answer(&graph, "t5", Answer::PickContact { id: b.id }).await;
+        assert_eq!(out.recipient_email.as_deref(), Some("b@example.com"));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_answer_fails_but_the_run_keeps_waiting_for_a_right_one() {
+        let saver = MemorySaver::new();
+        let path = temp_audio();
+        let graph = app(MemoryContacts::new(), saver.clone());
+        graph.invoke("t6", input(path.clone())).await.unwrap();
+        std::fs::remove_file(path).ok();
+
+        let bad = graph
+            .resume_with("t6", |mut s| {
+                s.answer = Some(Answer::EnterEmail { email: "nope".into() });
+                s
+            })
+            .await;
+        assert!(bad.is_err());
+        // 실패한 노드는 저장되지 않으므로 마지막 기록은 그대로 "기다리는 중"이다.
+        let last = saver.load_latest("t6").await.unwrap().unwrap();
+        assert_eq!((last.step, last.status), (2, Status::Waiting));
+
+        let out = answer(&graph, "t6", Answer::EnterEmail { email: "kim@example.com".into() }).await;
+        assert_eq!(out.recipient_email.as_deref(), Some("kim@example.com"));
     }
 
     #[tokio::test]
@@ -266,21 +497,22 @@ mod tests {
         let graph = app(store, MemorySaver::new())
             .with_on_event(move |e| sink.lock().unwrap().push(describe(e)));
 
-        // 주소록이 비어 있어서 sync_contacts에서 실패한다.
-        assert!(graph.invoke("t3", input(path.clone())).await.is_err());
+        // 주소록이 비어 있어서 sync_contacts에서 사람의 확인을 기다린다.
+        graph.invoke("t3", input(path.clone())).await.unwrap();
         std::fs::remove_file(path).ok();
 
         let lines = lines.lock().unwrap().clone();
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
         assert_eq!(lines[0], "음성 분석 중...");
         assert_eq!(lines[1], "음성 분석 완료");
         assert_eq!(lines[2], "주소록 확인 중...");
-        assert!(lines[3].starts_with("주소록 확인 실패: "));
-        assert!(lines[3].contains("김대리")); // 사용자가 원인을 알 수 있다
+        assert_eq!(lines[3], "주소록 확인 완료"); // 멈춤도 노드는 끝난 것이다
+        assert!(lines[4].contains("주소록 확인")); // 어느 단계에서 기다리는지 알린다
+        assert!(lines[4].contains("기다립니다."));
     }
 
     // 루프와 재시도를 실제 그래프로 확인
-    fn node_names(cps: &[crate::engine::checkpoint::Checkpoint]) -> Vec<&str> {
+    fn node_names(cps: &[Checkpoint]) -> Vec<&str> {
         cps.iter().map(|c| c.node.as_str()).collect()
     }
 
@@ -288,7 +520,7 @@ mod tests {
     async fn refines_once_then_passes() {
         let saver = MemorySaver::new();
         let path = temp_audio();
-        // 1차 검수 2점 → 보완 → 2차 검수 4점 → 발송
+        // 1차 검수 2점 → 보완 → 2차 검수 4점 → 발송 승인 → 발송
         let graph = app_with(
             known_store().await,
             saver.clone(),
@@ -304,6 +536,7 @@ mod tests {
         let rounds: Vec<(u8, u8)> = out.evaluations.iter().map(|e| (e.round, e.score)).collect();
         assert_eq!(rounds, [(1, 2), (2, 4)]); // 평가 이력(③)이 라운드별로 남는다
 
+        approve(&graph, "r1").await;
         let cps = saver.list("r1").await.unwrap();
         assert_eq!(
             node_names(&cps),
@@ -313,6 +546,8 @@ mod tests {
                 "critique_draft",
                 "refine_draft",
                 "critique_draft",
+                "approve_mail",
+                "approve_mail",
                 "send_email"
             ]
         );
@@ -329,14 +564,16 @@ mod tests {
             &[LOW, LOW, LOW], // 검수는 3번 일어난다
             &[REFINED, REFINED],
         );
-        let out = graph.invoke("r2", input(path.clone())).await.unwrap();
+        graph.invoke("r2", input(path.clone())).await.unwrap();
         std::fs::remove_file(path).ok();
+        let out = approve(&graph, "r2").await;
 
         assert_eq!(out.iteration_count, 2);
         assert_eq!(out.evaluations.len(), 3);
         assert_eq!(out.quality_score, Some(2)); // 점수가 낮아도 보냈다
         assert!(out.result_message.contains("발송 완료"));
-        assert_eq!(saver.list("r2").await.unwrap().len(), 8);
+        // process, sync, (critique, refine) x2, critique, approve(멈춤), approve, send
+        assert_eq!(saver.list("r2").await.unwrap().len(), 10);
     }
 
     #[tokio::test]
@@ -364,7 +601,7 @@ mod tests {
                 "process_audio",
                 "sync_contacts",
                 "critique_draft",
-                "send_email"
+                "approve_mail"
             ]
         );
     }
@@ -423,16 +660,21 @@ mod tests {
             })
             .await
             .unwrap();
-        let second = graph.resume("alt").await.unwrap();
+        let second = graph.resume("alt").await.unwrap(); // 검수를 다시 하고 승인 단계에서 멈춘다
 
         assert_eq!(second.body, "수정된 본문");
         assert_ne!(first.body, second.body); // 원래 실행의 결과는 그대로
         let alt = saver.list("alt").await.unwrap();
         assert_eq!(
             node_names(&alt),
-            ["process_audio", "sync_contacts", "critique_draft", "send_email"]
+            ["process_audio", "sync_contacts", "critique_draft", "approve_mail"]
         );
-        assert_eq!(alt.last().unwrap().status, Status::Done);
+        assert_eq!(alt.last().unwrap().status, Status::Waiting);
         assert_eq!(saver.list("orig").await.unwrap().len(), 4);
+
+        // 갈라진 갈래도 승인하면 고친 본문으로 발송된다.
+        let sent = approve(&graph, "alt").await;
+        assert!(sent.result_message.contains("발송 완료"));
+        assert_eq!(sent.body, "수정된 본문");
     }
 }

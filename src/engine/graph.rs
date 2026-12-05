@@ -108,7 +108,7 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
     }
 
     // 실행 중 일어나는 일(노드 시작/끝/실패, 일시정지, 종료)을 받을 함수를 단다.
-    // shortcut: 함수가 패닉하면 실행도 같이 죽는다. 사용자 코드를 믿는 단순한 방식이고, 필요해지면 막는다.
+    // 함수가 패닉하면 실행도 같이 죽는다. 사용자 코드를 믿는 단순한 방식이고, 필요해지면 막는다.
     pub fn with_on_event<F>(mut self, f: F) -> Self
     where
         F: Fn(&Event) + Send + Sync + 'static,
@@ -136,20 +136,29 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
 
     // 저장된 마지막 체크포인트에서 이어서 실행한다.
     pub async fn resume(&self, thread_id: &str) -> Result<S> {
+        self.resume_with(thread_id, |s| s).await
+    }
+
+    // 이어서 실행하되, 시작하기 전에 저장된 상태를 edit으로 고친다.
+    // HITL 답 상태 주입에 사용하고 고친 상태는 실행한 첫 노드가 끝나고 저장될 떄 기록한다.
+    pub async fn resume_with<F>(&self, thread_id: &str, edit: F) -> Result<S>
+    where 
+        F: FnOnce(S) -> S,
+    {
         let cp = self
             .saver
             .load_latest(thread_id)
             .await?
             .ok_or("저장된 체크포인트가 없습니다.")?;
         let node = cp.next_node.ok_or("이미 끝난 실행입니다.")?;
-        let state: S = serde_json::from_value(cp.state)?;
+        let state: S = edit(serde_json::from_value(cp.state)?);
         self.run(thread_id, node, state, cp.step + 1).await
     }
 
     // 타임트래블: thread_id의 step 지점까지의 기록을 새 thread_id로 복사하고,
     // 그 지점의 상태를 edit으로 고쳐 둔다. 이어서 resume(new_thread_id)을 부르면 그 지점부터 다시 실행된다.
     // 원래 기록은 건드리지 않는다. (같은 thread_id에 덮어쓰면 (thread_id, step) 키가 겹친다.)
-    // shortcut: 복사 도중 저장이 실패하면 새 thread_id에 일부만 남는다. 다른 이름으로 다시 해야 한다.
+    // 복사 도중 저장이 실패하면 새 thread_id에 일부만 남는다. 다른 이름으로 다시 해야 한다.
     pub async fn fork<F>(
         &self,
         thread_id: &str,
@@ -200,7 +209,7 @@ impl<S: State, C: Checkpointer> CompiledGraph<S, C> {
     }
 
     // 노드를 하나씩 실행한다. 노드가 끝날 때마다 체크포인트를 저장한다.
-    // shortcut: 저장 실패나 없는 노드 이름 같은 엔진 내부 에러는 이벤트 없이 Err로만 돌려준다.
+    // 저장 실패나 없는 노드 이름 같은 엔진 내부 에러는 이벤트 없이 Err로만 돌려준다.
     async fn run_inner(
         &self,
         thread_id: &str,
@@ -522,4 +531,51 @@ mod tests {
 
         assert!(saver.list("x").await.unwrap().is_empty());
     }
+
+     #[tokio::test]
+     async fn resume_with_edits_the_state_before_running_again() {
+         let saver = MemorySaver::new();
+         let app = graph(|s| match s.n {
+             2 => Next::Pause,
+             n if n >= 3 => Next::End,
+             _ => Next::Node("inc".into()),
+         })
+         .compile(saver.clone())
+         .unwrap();
+ 
+         app.invoke("h1", Counter { n: 0 }).await.unwrap(); // 1, 2에서 멈춘다.
+         let waiting = saver.load_latest("h1").await.unwrap().unwrap();
+         assert_eq!(waiting.status, Status::Waiting);
+         assert_eq!(waiting.state["n"], 2);
+ 
+         // 사람의 답 대신 n에 10을 더해 넣고 재개한다. 멈췄던 노드(inc)가 다시 실행된다.
+         let out = app
+             .resume_with("h1", |mut s| {
+                 s.n += 10;
+                 s
+             })
+             .await
+             .unwrap();
+         assert_eq!(out.n, 13);
+ 
+         let cps = saver.list("h1").await.unwrap();
+         assert_eq!(cps.iter().map(|c| c.step).collect::<Vec<_>>(), vec![1, 2, 3]);
+         assert_eq!(cps[1].state["n"], 2); // 멈춘 기록은 그대로 남는다.
+         assert_eq!(cps[2].state["n"], 13);
+         assert_eq!(cps[2].status, Status::Done);
+     }
+ 
+     #[tokio::test]
+     async fn plain_resume_still_works_and_a_finished_run_cannot_resume() {
+         let saver = MemorySaver::new();
+         let app = graph(|s| if s.n >= 3 { Next::End } else { Next::Pause })
+             .compile(saver.clone())
+             .unwrap();
+         app.invoke("h2", Counter { n: 0 }).await.unwrap(); // n=1에서 멈춤
+         app.resume("h2").await.unwrap(); // n=2에서 또 멈춤
+         let out = app.resume("h2").await.unwrap(); // n=3에서 끝
+         assert_eq!(out.n, 3);
+         assert!(app.resume("h2").await.is_err()); // 끝난 실행
+         assert!(app.resume_with("none", |s| s).await.is_err()); // 없는 실행
+     }
 }

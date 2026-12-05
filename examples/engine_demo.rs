@@ -7,7 +7,13 @@ use voice_mail_agent::llm::mock::MockLlm;
 use voice_mail_agent::prompts::Prompts;
 use voice_mail_agent::voicemail::contacts::{ContactStore, MemoryContacts};
 use voice_mail_agent::voicemail::graph::build_graph;
-use voice_mail_agent::voicemail::state::VoiceMailState;
+use voice_mail_agent::voicemail::state::{Answer, VoiceMailState};
+
+// 발송 전 승인에서 멈춘 실행에 "승인" 답을 넣어 이어서 실행할 때 쓰는 고치기 함수
+fn approve(mut s: VoiceMailState) -> VoiceMailState {
+    s.answer = Some(Answer::Approve);
+    s
+}
 
 const EXTRACT: &str = r#"{"transcript":"내일 3시 회의 확인","recipient_name":"김대리","mentioned_email":null,"subject":"회의 확인","body":"내일 3시 회의 가능하신지요."}"#;
 const GOOD: &str = r#"{"score":5,"feedback":""}"#;
@@ -36,7 +42,7 @@ async fn run() -> Result<()> {
     std::fs::write(&path, [0u8; 16])?;
 
     println!("===== 1. 처음 실행 (thread_id: orig) =====");
-    let first = graph
+    graph
         .invoke(
             "orig",
             VoiceMailState {
@@ -45,8 +51,9 @@ async fn run() -> Result<()> {
                 ..Default::default()
             },
         )
-        .await?;
+        .await?; // 발송 전 승인에서 멈춘다. 
     std::fs::remove_file(&path).ok();
+    let first = graph.resume_with("orig", approve).await?; // 승인하고 이어서 실행
 
     println!("===== 2. 타임트래블: orig의 step 2로 돌아가 본문을 고치고 alt로 이어서 실행 =====");
     graph
@@ -55,7 +62,8 @@ async fn run() -> Result<()> {
             s
         })
         .await?;
-    let second = graph.resume("alt").await?;
+    graph.resume("alt").await?; // 다시 승인 단계에서 멈춘다. 
+    let second = graph.resume_with("alt", approve).await?;
 
     println!("===== 3. 결과 비교 =====");
     for (name, out) in [("orig", &first), ("alt", &second)] {

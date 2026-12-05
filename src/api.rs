@@ -1,12 +1,13 @@
 use crate::engine::graph::CompiledGraph;
 use crate::engine::Result;
+use crate::engine::Status;
 use crate::engine::checkpoint::Checkpointer;
 use crate::llm::Llm;
 use crate::prompts::Prompts;
 use crate::voicemail::contacts::ContactStore;
 use crate::voicemail::graph::build_graph;
 use crate::voicemail::progress::describe;
-use crate::voicemail::state::{Evaluation, VoiceMailState};
+use crate::voicemail::state::{Answer, Ask, Evaluation, VoiceMailState};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, hash_map::Entry};
+use std::future::Future;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +30,7 @@ pub struct Run {
 enum Outcome {
     #[default]
     Running,
+    Waiting,
     Done,
     Failed(String)
 }
@@ -58,6 +61,7 @@ where
     Router::new()
         .route("/v1/voice-mail/process", post(process::<A, T, C, P>))
         .route("/v1/voice-mail/start", post(start_run::<A, T, C, P>))
+        .route("/v1/voice-mail/{thread_id}/resume", post(resume_run::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/progress", get(progress::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/history", get(history::<A, T, C, P>))
         .merge(crate::web::routes()) // 화면용
@@ -158,6 +162,8 @@ pub(crate) struct HistoryView {
     evaluations: Vec<Evaluation>,
     final_mail: MailView,
     contact: ContactView,
+    ask: Option<Ask>,
+    discarded: bool,
 }
 
 // 저장된 체크포인트들로 이력 화면용 데이터 생성 (기록이 없는 경우 None)
@@ -192,6 +198,8 @@ pub(crate) async fn load_view<P: Checkpointer>(saver: &P, thread_id: &str) -> Re
             email: s.recipient_email, 
             action: s.contact_action,
         },
+        ask: s.ask,
+        discarded: s.discarded,
     }))
 }
 
@@ -207,6 +215,35 @@ struct ProcessRequest {
 struct ProcessResponse {
     progress: Vec<String>,
     result: HistoryView,
+}
+
+// 요청마다 그래프를 새로 만든다. 진행 알림은 실행 기록(runs)에 쌓인다. (prepare와 resume_run이 같이 쓴다)
+fn make_graph<A, T, C, P>(
+    st: &AppState<A, T, C, P>,
+    thread_id: &str,
+) -> Result<CompiledGraph<VoiceMailState, P>>
+where
+    A: Llm + 'static,
+    T: Llm + 'static,
+    C: ContactStore + 'static,
+    P: Checkpointer + Clone + 'static,
+{
+    let (runs, tid) = (st.runs.clone(), thread_id.to_string());
+    Ok(build_graph(
+        st.audio.clone(),
+        st.critique.clone(),
+        st.refine.clone(),
+        st.prompts.clone(),
+        st.store.clone(),
+    )
+    .compile(st.saver.clone())?
+    .with_on_event(move |e| {
+        let line = describe(e);
+        tracing::info!(thread_id = %tid, "{line}");
+        if let Some(run) = runs.lock().unwrap().get_mut(&tid) {
+            run.lines.push(line);
+        }
+    }))
 }
 
 // 검사를 마치고 그래프를 만든다. 실행은 하지 않는다. (process와 start가 같이 쓴다)
@@ -244,23 +281,7 @@ where
         return Err(used());
     }
 
-    // 요청마다 그래프를 새로 만든다. 진행 알림은 실행 기록(runs)에 쌓인다.
-    let (runs, tid) = (st.runs.clone(), req.thread_id.clone());
-    let graph = build_graph(
-        st.audio.clone(),
-        st.critique.clone(),
-        st.refine.clone(),
-        st.prompts.clone(),
-        st.store.clone(),
-    )
-    .compile(st.saver.clone())?
-    .with_on_event(move |e| {
-        let line = describe(e);
-        tracing::info!(thread_id = %tid, "{line}");
-        if let Some(run) = runs.lock().unwrap().get_mut(&tid) {
-            run.lines.push(line);
-        }
-    });
+    let graph = make_graph(st, &req.thread_id)?;
 
     // 아직 체크포인트가 없는 실행 중에도 중복을 막으려고, 확인과 등록을 한 번에 한다.
     match st.runs.lock().unwrap().entry(req.thread_id.clone()) {
@@ -278,17 +299,18 @@ where
     Ok((graph, state))
 }
 
-// 실행이 끝났음(성공 또는 실패)을 기록한다.
-fn finish(runs: &Runs, thread_id: &str, result: &std::result::Result<(), String>) {
+// 실행이 한 번 멈췄음을 기록한다. Ok(true)는 사람의 확인을 기다리는 중, Ok(false)는 끝, Err는 실패다.
+fn finish(runs: &Runs, thread_id: &str, result: &std::result::Result<bool, String>) {
     if let Some(run) = runs.lock().unwrap().get_mut(thread_id) {
         run.outcome = match result {
-            Ok(()) => Outcome::Done,
+            Ok(true) => Outcome::Waiting,
+            Ok(false) => Outcome::Done,
             Err(e) => Outcome::Failed(e.clone()),
         };
     }
 }
 
-// 음성 파일 하나를 받아 그래프를 끝까지 실행하고 결과 반환
+// 음성 파일 하나를 받아 그래프를 끝까지(또는 사람의 확인이 필요한 곳까지) 실행하고 결과 반환
 async fn process<A, T, C, P>(
     State(st): State<Arc<AppState<A, T, C, P>>>,
     Json(req): Json<ProcessRequest>,
@@ -304,7 +326,7 @@ where
     let ran = graph
         .invoke(&req.thread_id, state)
         .await
-        .map(|_| ())
+        .map(|s| s.ask.is_some())
         .map_err(|e| e.to_string());
     finish(&st.runs, &req.thread_id, &ran);
     if let Err(message) = ran {
@@ -331,6 +353,25 @@ fn progress_lines(runs: &Runs, thread_id: &str) -> Vec<String> {
     map.get(thread_id).map(|r| r.lines.clone()).unwrap_or_default()
 }
 
+// 일을 뒤에서 돌리고, 한 번 멈추면(끝, 사람 대기, 실패) 실행 기록에 남긴다. (start_run과 resume_run이 같이 쓴다)
+fn spawn_run<F>(runs: Runs, thread_id: String, work: F)
+where
+    F: Future<Output = Result<VoiceMailState>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        // 안쪽 작업이 패닉으로 죽어도 바깥에서 "실패"로 기록하려고 한 겹 더 감싼다.
+        let inner = tokio::spawn(async move {
+            work.await
+                .map(|s| s.ask.is_some())
+                .map_err(|e| e.to_string())
+        });
+        let ran = inner
+            .await
+            .unwrap_or_else(|e| Err(format!("실행 중 오류로 멈췄습니다: {e}")));
+        finish(&runs, &thread_id, &ran);
+    });
+}
+
 // POST /v1/voice-mail/start
 // 그래프를 뒤에서 돌리고 바로 202로 답한다. 진행은 progress로 물어본다.
 
@@ -350,24 +391,9 @@ where
     P: Checkpointer + Clone + 'static,
 {
     let (graph, state) = prepare(&st, &req).await?;
-    let (runs, tid) = (st.runs.clone(), req.thread_id.clone());
-
-    tokio::spawn(async move {
-        // 안쪽 작업이 패닉으로 죽어도 바깥에서 "실패"로 기록하려고 한 겹 더 감싼다.
-        let work = tokio::spawn({
-            let tid = tid.clone();
-            async move {
-                graph
-                    .invoke(&tid, state)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-        });
-        let ran = work
-            .await
-            .unwrap_or_else(|e| Err(format!("실행 중 오류로 멈췄습니다: {e}")));
-        finish(&runs, &tid, &ran);
+    let tid = req.thread_id.clone();
+    spawn_run(st.runs.clone(), tid.clone(), async move {
+        graph.invoke(&tid, state).await
     });
 
     Ok((
@@ -378,10 +404,84 @@ where
     ))
 }
 
+// POST /v1/voice-mail/{thread_id}/resume
+// 사람의 확인을 기다리는 실행에 답을 넣고 이어서 실행한다. start처럼 바로 202로 답하고 진행은 progress로 본다.
+// 본문 예: {"kind":"pick_contact","id":2} / {"kind":"enter_email","email":"..."} / {"kind":"approve"}
+//        {"kind":"edit","subject":"...","body":"..."} / {"kind":"discard"}
+async fn resume_run<A, T, C, P>(
+    State(st): State<Arc<AppState<A, T, C, P>>>,
+    Path(thread_id): Path<String>,
+    Json(answer): Json<Answer>,
+) -> std::result::Result<(StatusCode, Json<StartResponse>), ApiError>
+where
+    A: Llm + 'static,
+    T: Llm + 'static,
+    C: ContactStore + 'static,
+    P: Checkpointer + Clone + 'static,
+{
+    if !valid_thread_id(&thread_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "thread_id는 영문, 숫자, 하이픈, 언더바, 1~64자 이내여야 합니다.",
+        ));
+    }
+    let Some(cp) = st.saver.load_latest(&thread_id).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("thread_id '{thread_id}'의 기록이 없습니다."),
+        ));
+    };
+    if cp.status != Status::Waiting {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "사람의 확인을 기다리는 실행이 아닙니다.",
+        ));
+    }
+
+    // 무엇을 물어본 중인지 읽고, 그에 맞는 답인지 실행하기 전에 검사한다.
+    let s: VoiceMailState = serde_json::from_value(cp.state)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(ask) = s.ask else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "물어본 내용이 없어서 답을 받을 수 없습니다.",
+        ));
+    };
+    answer
+        .fits(&ask)
+        .map_err(|why| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, why))?;
+
+    // 이미 이어서 실행 중이면 막고, 아니면 "진행 중"으로 되돌린다. (서버를 다시 켠 뒤라 기록이 없으면 새로 만든다.)
+    {
+        let mut map = st.runs.lock().unwrap();
+        let run = map.entry(thread_id.clone()).or_default();
+        if matches!(run.outcome, Outcome::Running) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "이미 이어서 실행 중입니다.",
+            ));
+        }
+        run.outcome = Outcome::Running;
+    }
+
+    let graph = make_graph(&st, &thread_id)?;
+    let tid = thread_id.clone();
+    spawn_run(st.runs.clone(), tid.clone(), async move {
+        graph
+            .resume_with(&tid, move |mut s| {
+                s.answer = Some(answer);
+                s
+            })
+            .await
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(StartResponse { thread_id })))
+}
+
 // GET /v1/voice-mail/{thread_id}/progress
 #[derive(Serialize)]
 struct ProgressView {
-    state: &'static str, // running, done, failed
+    state: &'static str, // running, waiting, done, failed
     progress: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -406,6 +506,7 @@ where
     };
     let (state, error) = match &run.outcome {
         Outcome::Running => ("running", None),
+        Outcome::Waiting => ("waiting", None),
         Outcome::Done => ("done", None),
         Outcome::Failed(e) => ("failed", Some(e.clone())),
     };
@@ -559,14 +660,17 @@ mod tests {
                 .unwrap()
                 .contains("음성 분석")
         );
-        assert!(progress.last().unwrap().as_str().unwrap().contains("끝났"));
+        assert!(progress.last().unwrap().as_str().unwrap().contains("확인을 기다립니다"));
 
+        // 발송 전 승인에서 멈춘다. 아직 보내지 않았다.
         let result = &body["result"];
-        assert_eq!(result["status"], "done");
+        assert_eq!(result["status"], "waiting");
+        assert_eq!(result["ask"]["kind"], "approve_mail");
         assert_eq!(result["steps"].as_array().unwrap().len(), 4);
         assert_eq!(result["final_mail"]["to_email"], "kim@example.com");
         assert_eq!(result["final_mail"]["subject"], "회의 확인");
         assert_eq!(result["final_mail"]["quality_score"], 5);
+        assert_eq!(result["final_mail"]["result_message"], "");
         assert_eq!(result["contact"]["action"], "existing");
         assert_eq!(result["evaluations"][0]["round"], 1);
 
@@ -618,21 +722,22 @@ mod tests {
 
     #[tokio::test]
     async fn failed_run_is_500_but_the_partial_history_is_kept() {
-        // 주소록이 비어 있어서 sync_contacts에서 실패한다.
-        let (base, _saver, dir) = start(&[EXTRACT], &[GOOD], &[]).await;
+        // 검수 모델의 준비된 답이 없어서 critique_draft에서 실패한다.
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[], &[("김대리", "kim@example.com")]).await;
         let (code, body) =
             post_process(&base, json!({"thread_id": "f1", "audio_path": "memo.wav"})).await;
         assert_eq!(code, 500);
-        assert!(body["error"].as_str().unwrap().contains("김대리"));
+        assert!(body["error"].as_str().unwrap().contains("소진"));
         assert_eq!(body["thread_id"], "f1");
 
         let (code, hist) = get_history(&base, "f1").await;
         assert_eq!(code, 200);
         let steps = hist["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 1); // process_audio까지는 저장되어 있다
-        assert_eq!(steps[0]["node"], "process_audio");
+        assert_eq!(steps.len(), 2); // sync_contacts까지는 저장되어 있다
+        assert_eq!(steps[1]["node"], "sync_contacts");
         assert_eq!(hist["status"], "running"); // 끝나지 않았다
-        assert_eq!(hist["final_mail"]["to_email"], Value::Null);
+        assert_eq!(hist["final_mail"]["quality_score"], Value::Null); // 검수 전에 멈췄다
         std::fs::remove_dir_all(dir).ok();
     }
     // 화면 요청: (응답 코드, Content-Type, 본문 글자)
@@ -664,6 +769,8 @@ mod tests {
             start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
         let body = json!({"thread_id": "t1", "audio_path": "memo.wav"});
         assert_eq!(post_process(&base, body).await.0, 200);
+        assert_eq!(resume(&base, "t1", json!({"kind": "approve"})).await.0, 202);
+        wait_finished(&base, "t1").await;
 
         let (code, kind, html) = get_page(&base, "/mail/t1").await;
         assert_eq!(code, 200);
@@ -689,7 +796,7 @@ mod tests {
         let evil = r#"{"transcript":"t","recipient_name":"김대리","mentioned_email":null,"subject":"<b>제목</b>","body":"<script>alert(1)</script>"}"#;
         let (base, _saver, dir) = start(&[evil], &[GOOD], &[("김대리", "kim@example.com")]).await;
         let body = json!({"thread_id": "x1", "audio_path": "memo.wav"});
-        assert_eq!(post_process(&base, body).await.0, 200);
+        assert_eq!(post_process(&base, body).await.0, 200); // 승인 대기 화면에도 모델이 쓴 글이 들어간다
 
         let (_, _, html) = get_page(&base, "/mail/x1").await;
         assert!(html.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"));
@@ -775,31 +882,33 @@ mod tests {
         // 문을 열면 끝까지 간다.
         open.store(true, Ordering::SeqCst);
         let p = wait_finished(&base, "bg1").await;
-        assert_eq!(p["state"], "done");
+        assert_eq!(p["state"], "waiting"); // 발송 전 승인에서 멈춘다.
         assert!(p.get("error").is_none());
         let lines = p["progress"].as_array().unwrap();
-        assert!(lines.last().unwrap().as_str().unwrap().contains("끝났"));
+        assert!(lines.last().unwrap().as_str().unwrap().contains("확인을 기다립니다"));
 
         let (code, hist) = get_history(&base, "bg1").await;
         assert_eq!(code, 200);
-        assert_eq!(hist["status"], "done");
+        assert_eq!(hist["status"], "waiting");
+        assert_eq!(hist["ask"]["kind"], "approve_mail");
         assert_eq!(hist["final_mail"]["to_email"], "kim@example.com");
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn a_failed_background_run_is_reported_as_failed() {
-        // 주소록이 비어 있어서 sync_contacts에서 실패한다.
-        let (base, _saver, dir) = start(&[EXTRACT], &[GOOD], &[]).await;
+        // 검수 모델의 준비된 답이 없어서 critique_draft에서 실패한다.
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[], &[("김대리", "kim@example.com")]).await;
         let body = json!({"thread_id": "bg2", "audio_path": "memo.wav"});
         assert_eq!(post_start(&base, body).await.0, 202);
 
         let p = wait_finished(&base, "bg2").await;
         assert_eq!(p["state"], "failed");
-        assert!(p["error"].as_str().unwrap().contains("김대리"));
+        assert!(p["error"].as_str().unwrap().contains("소진"));
 
         let (_, hist) = get_history(&base, "bg2").await;
-        assert_eq!(hist["steps"].as_array().unwrap().len(), 1); // 실패 전까지는 저장되어 있다
+        assert_eq!(hist["steps"].as_array().unwrap().len(), 2); // 실패 전까지는 저장되어 있다
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -816,6 +925,153 @@ mod tests {
             post_start(&base, json!({"thread_id": "ok", "audio_path": "../x.wav"})).await;
         assert_eq!(code, 400);
         assert_eq!(get_progress(&base, "ok").await.0, 404); // 검사에서 막혔으니 등록되지 않았다
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- 사람의 확인(resume) ----
+
+    async fn resume(base: &str, thread_id: &str, answer: Value) -> (u16, Value) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/voice-mail/{thread_id}/resume"))
+            .json(&answer)
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.json().await.unwrap())
+    }
+
+    // 승인 대기까지 와 있는 실행을 만든다.
+    async fn waiting_at_approval(base: &str, thread_id: &str) {
+        let body = json!({"thread_id": thread_id, "audio_path": "memo.wav"});
+        let (code, resp) = post_process(base, body).await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["ask"]["kind"], "approve_mail");
+    }
+
+    #[tokio::test]
+    async fn approve_sends_the_mail_and_the_run_is_done() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
+        waiting_at_approval(&base, "r1").await;
+
+        let (code, resp) = resume(&base, "r1", json!({"kind": "approve"})).await;
+        assert_eq!(code, 202);
+        assert_eq!(resp["thread_id"], "r1");
+        let p = wait_finished(&base, "r1").await;
+        assert_eq!(p["state"], "done");
+
+        let (_, hist) = get_history(&base, "r1").await;
+        assert_eq!(hist["status"], "done");
+        assert_eq!(hist["ask"], Value::Null);
+        assert_eq!(hist["discarded"], false);
+        assert!(!hist["final_mail"]["result_message"].as_str().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn edit_sends_the_edited_text() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
+        waiting_at_approval(&base, "r2").await;
+
+        let edit = json!({"kind": "edit", "subject": "수정 제목", "body": "수정 본문"});
+        assert_eq!(resume(&base, "r2", edit).await.0, 202);
+        assert_eq!(wait_finished(&base, "r2").await["state"], "done");
+
+        let (_, hist) = get_history(&base, "r2").await;
+        assert_eq!(hist["final_mail"]["subject"], "수정 제목");
+        assert_eq!(hist["final_mail"]["body"], "수정 본문");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn discard_ends_without_sending() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
+        waiting_at_approval(&base, "r3").await;
+
+        assert_eq!(resume(&base, "r3", json!({"kind": "discard"})).await.0, 202);
+        assert_eq!(wait_finished(&base, "r3").await["state"], "done");
+
+        let (_, hist) = get_history(&base, "r3").await;
+        assert_eq!(hist["status"], "done");
+        assert_eq!(hist["discarded"], true);
+        assert!(hist["final_mail"]["result_message"].as_str().unwrap().contains("폐기")); // 보내지 않았다
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unknown_contact_asks_for_an_email_then_registers_it() {
+        let (base, _saver, dir) = start(&[EXTRACT], &[GOOD], &[]).await;
+        let body = json!({"thread_id": "r4", "audio_path": "memo.wav"});
+        let (code, resp) = post_process(&base, body).await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["status"], "waiting");
+        assert_eq!(resp["result"]["ask"]["kind"], "enter_email");
+
+        // 이메일 모양이 아니면 실행하기 전에 422로 막는다. 계속 대기 상태다.
+        let bad = resume(&base, "r4", json!({"kind": "enter_email", "email": "kim"})).await;
+        assert_eq!(bad.0, 422);
+
+        let ok = json!({"kind": "enter_email", "email": "kim@example.com"});
+        assert_eq!(resume(&base, "r4", ok).await.0, 202);
+        // 이어서 검수를 거쳐 승인 대기까지 간다.
+        assert_eq!(wait_finished(&base, "r4").await["state"], "waiting");
+        let (_, hist) = get_history(&base, "r4").await;
+        assert_eq!(hist["ask"]["kind"], "approve_mail");
+        assert_eq!(hist["contact"]["action"], "created");
+        assert_eq!(hist["final_mail"]["to_email"], "kim@example.com");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn two_people_with_the_same_name_ask_which_one() {
+        let (base, _saver, dir) = start(
+            &[EXTRACT],
+            &[GOOD],
+            &[("김대리", "a@example.com"), ("김대리", "b@example.com")],
+        )
+        .await;
+        let body = json!({"thread_id": "r5", "audio_path": "memo.wav"});
+        let (_, resp) = post_process(&base, body).await;
+        let ask = &resp["result"]["ask"];
+        assert_eq!(ask["kind"], "choose_contact");
+        let candidates = ask["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+
+        // 후보에 없는 번호는 422
+        let nope = json!({"kind": "pick_contact", "id": 9999});
+        assert_eq!(resume(&base, "r5", nope).await.0, 422);
+
+        let id = candidates[1]["id"].clone();
+        let pick = json!({"kind": "pick_contact", "id": id});
+        assert_eq!(resume(&base, "r5", pick).await.0, 202);
+        assert_eq!(wait_finished(&base, "r5").await["state"], "waiting");
+        let (_, hist) = get_history(&base, "r5").await;
+        assert_eq!(hist["final_mail"]["to_email"], candidates[1]["email"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_what_it_cannot_accept() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
+        waiting_at_approval(&base, "r6").await;
+
+        // 종류가 맞지 않는 답
+        let wrong = resume(&base, "r6", json!({"kind": "enter_email", "email": "a@b.com"})).await;
+        assert_eq!(wrong.0, 422);
+        // 빈 수정 내용
+        let empty = json!({"kind": "edit", "subject": "", "body": " "});
+        assert_eq!(resume(&base, "r6", empty).await.0, 422);
+        // 모르는 thread_id, 잘못된 thread_id
+        assert_eq!(resume(&base, "nope", json!({"kind": "approve"})).await.0, 404);
+        assert_eq!(resume(&base, "a b", json!({"kind": "approve"})).await.0, 400);
+
+        // 끝난 실행에는 다시 답할 수 없다.
+        assert_eq!(resume(&base, "r6", json!({"kind": "approve"})).await.0, 202);
+        wait_finished(&base, "r6").await;
+        assert_eq!(resume(&base, "r6", json!({"kind": "approve"})).await.0, 409);
         std::fs::remove_dir_all(dir).ok();
     }
 }

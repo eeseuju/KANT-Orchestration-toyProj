@@ -82,6 +82,11 @@
                     }
                     const p = await r.json();
                     showLines(p.progress);
+                    if (p.state === "waiting") {
+                        status.textContent = "사람의 확인이 필요해서 멈췄습니다. ";
+                        appendLink(threadId, "확인하러 가기");
+                        return;
+                    }
                     if (p.state === "done") {
                         status.textContent = "";
                         appendLink(threadId, "완료되었습니다. 결과 보기");

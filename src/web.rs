@@ -143,7 +143,9 @@ mod tests {
                 "quality_score": 5,
                 "result_message": "발송 완료 (콘솔 로그만, 실제 발송 아님): kim@example.com"
             },
-            "contact": {"name": "김대리", "email": "kim@example.com", "action": "existing"}
+            "contact": {"name": "김대리", "email": "kim@example.com", "action": "existing"},
+            "ask": null,
+            "discarded": false
         })
     }
 
@@ -209,5 +211,87 @@ mod tests {
         assert_eq!(list_audio(&dir), ["a.MP3", "b.wav", "c.m4a"]);
         assert!(list_audio(&dir.join("nope")).is_empty());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- 확인 패널 ----
+
+    fn waiting_view(ask: serde_json::Value) -> Value {
+        let mut v = view_json("waiting");
+        v["ask"] = ask;
+        Value::from(Serde(&v))
+    }
+
+    #[test]
+    fn waiting_page_asks_which_contact_to_use() {
+        let ask = json!({"kind": "choose_contact", "candidates": [
+            {"id": 3, "name": "김대리", "email": "a@example.com"},
+            {"id": 9, "name": "김대리", "email": "b@example.com"}
+        ]});
+        let html = page("mail.html", context! { view => waiting_view(ask) });
+        assert!(html.contains("확인 대기 중"));
+        assert!(html.contains(r#"data-answer="pick_contact""#));
+        assert!(html.contains(r#"value="3""#) && html.contains("b@example.com"));
+        assert!(html.contains(r#"value="9""#));
+        assert!(!html.contains("실제로 발송되지 않았습니다"));
+    }
+
+    #[test]
+    fn waiting_page_asks_before_saving_a_new_contact() {
+        let ask = json!({"kind": "confirm_contact", "email": "park@example.com"});
+        let html = page("mail.html", context! { view => waiting_view(ask) });
+        assert!(html.contains(r#"data-answer="confirm_contact""#));
+        assert!(html.contains(r#"value="park@example.com""#)); // 들은 이메일이 미리 채워져 있다
+        for kind in ["approve", "enter_email", "discard"] {
+            assert!(html.contains(&format!(r#"data-kind="{kind}""#)), "{kind} 버튼");
+        }
+    }
+
+    #[test]
+    fn waiting_page_asks_for_an_email() {
+        let html = page("mail.html", context! { view => waiting_view(json!({"kind": "enter_email"})) });
+        assert!(html.contains(r#"data-answer="enter_email""#));
+        assert!(html.contains(r#"type="email""#));
+    }
+
+    #[test]
+    fn waiting_page_asks_for_approval_with_the_draft_filled_in() {
+        let html = page("mail.html", context! { view => waiting_view(json!({"kind": "approve_mail"})) });
+        assert!(html.contains(r#"data-answer="approve_mail""#));
+        for kind in ["approve", "edit", "discard"] {
+            assert!(html.contains(&format!(r#"data-kind="{kind}""#)), "{kind}");
+        }
+        assert!(html.contains(r#"value="회의 확인""#)); // 제목이 입력칸에 들어 있다
+        assert!(html.contains("내일 3시 회의 가능하신지요.")); // 본문이 입력칸에 들어 있다
+        assert!(html.contains(r#"data-thread="t1""#));
+    }
+
+    #[test]
+    fn the_approval_form_escapes_what_the_model_wrote() {
+        let mut v = view_json("waiting");
+        v["ask"] = json!({"kind": "approve_mail"});
+        v["final_mail"]["body"] = json!("</textarea><script>alert(1)</script>");
+        v["final_mail"]["subject"] = json!(r#""><script>alert(2)</script>"#);
+        let html = page("mail.html", context! { view => Value::from(Serde(&v)) });
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;&#x2f;textarea&gt;"));
+    }
+
+    #[test]
+    fn no_panel_unless_the_run_is_waiting_with_a_question() {
+        let html = page("mail.html", context! { view => view("done") });
+        assert!(!html.contains(r#"id="panel""#));
+        let mut v = view_json("running");
+        v["ask"] = json!({"kind": "approve_mail"}); // 진행 중이면 패널을 보이지 않는다
+        let html = page("mail.html", context! { view => Value::from(Serde(&v)) });
+        assert!(!html.contains(r#"id="panel""#));
+    }
+
+    #[test]
+    fn discarded_run_says_so_instead_of_the_simulation_notice() {
+        let mut v = view_json("done");
+        v["discarded"] = json!(true);
+        let html = page("mail.html", context! { view => Value::from(Serde(&v)) });
+        assert!(html.contains("폐기됨"));
+        assert!(!html.contains("실제로 발송되지 않았습니다"));
     }
 }

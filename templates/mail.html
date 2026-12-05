@@ -3,10 +3,60 @@
 {% block content %}
 <h1>보낸 메일함</h1>
 
-{% if view.status == "done" %}
+{% if view.discarded %}
+<p class="banner warn" role="status"><strong>폐기됨:</strong> 사용자가 이 메일을 보내지 않기로 했습니다. 발송 기록이 없습니다.</p>
+{% elif view.status == "done" %}
 <p class="banner sim" role="note"><strong>시뮬레이션:</strong> 이 메일은 실제로 발송되지 않았습니다. 서버 콘솔에 기록만 남겼습니다.</p>
+{% elif view.status == "waiting" %}
+<p class="banner warn" role="status"><strong>확인 대기 중:</strong> 사람의 확인이 필요해서 멈춰 있습니다. 아래에서 답하면 이어서 실행합니다.</p>
 {% else %}
 <p class="banner warn" role="alert">이 실행은 아직 끝나지 않았습니다(실패했거나 진행 중입니다). 아래는 지금까지 저장된 내용입니다.</p>
+{% endif %}
+
+{% if view.status == "waiting" and view.ask %}
+<section class="card" id="panel" data-thread="{{ view.thread_id }}" aria-label="사람의 확인">
+    <h2>확인이 필요합니다</h2>
+
+    {% if view.ask.kind == "choose_contact" %}
+    <p>주소록에 '{{ view.contact.name }}'이(가) 여러 명 있습니다. 누구에게 보낼까요?</p>
+    <form data-answer="pick_contact">
+        {% for c in view.ask.candidates %}
+        <p><label><input type="radio" name="id" value="{{ c.id }}" {% if loop.first %}checked{% endif %}>
+                {{ c.name }} &lt;{{ c.email }}&gt;</label></p>
+        {% endfor %}
+        <button type="submit">이 사람에게 보내기</button>
+    </form>
+
+    {% elif view.ask.kind == "enter_email" %}
+    <p>주소록에 '{{ view.contact.name }}'이(가) 없고 음성에서도 이메일을 알 수 없습니다. 이메일을 입력하면 주소록에 새로 등록하고 이어서 진행합니다.</p>
+    <form data-answer="enter_email">
+        <p><label>이메일 <input type="email" name="email" required placeholder="name@example.com"></label></p>
+        <button type="submit">등록하고 계속</button>
+    </form>
+
+    {% elif view.ask.kind == "confirm_contact" %}
+    <p>주소록에 '{{ view.contact.name }}'이(가) 없습니다. 음성에서 들은 이메일 &lt;{{ view.ask.email }}&gt;(으)로 새 연락처를 저장하고 이어서 진행할까요? 이메일이 틀렸다면 고쳐서 저장할 수 있습니다.</p>
+    <form data-answer="confirm_contact">
+        <p><label>이메일 <input type="email" name="email" value="{{ view.ask.email }}" size="40"></label></p>
+        <button type="button" data-kind="approve">저장하고 계속</button>
+        <button type="button" data-kind="enter_email">고쳐서 저장하고 계속</button>
+        <button type="button" data-kind="discard">저장하지 않고 폐기</button>
+    </form>
+
+    {% elif view.ask.kind == "approve_mail" %}
+    <p>아래 메일을 보낼까요? 고쳐서 승인할 수도 있습니다. (이 프로젝트는 실제로 발송하지 않고 콘솔에 기록만 남깁니다.)</p>
+    <form data-answer="approve_mail">
+        <p><label>제목<br><input type="text" name="subject" value="{{ view.final_mail.subject }}" size="60"></label></p>
+        <p><label>본문<br><textarea name="body" rows="8" cols="60">{{ view.final_mail.body }}</textarea></label></p>
+        <button type="button" data-kind="approve">승인</button>
+        <button type="button" data-kind="edit">고쳐서 승인</button>
+        <button type="button" data-kind="discard">폐기</button>
+    </form>
+    {% endif %}
+
+    <p id="panel-status" role="status" aria-live="polite"></p>
+    <ol id="panel-progress"></ol>
+</section>
 {% endif %}
 
 <article class="card" aria-label="메일 내용">
@@ -30,7 +80,7 @@
     {% if view.contact.email %}&lt;{{ view.contact.email }}&gt;{% endif %}
     —
     {% if view.contact.action == "existing" %}주소록에 있던 연락처를 사용했습니다.
-    {% elif view.contact.action == "created" %}음성에서 언급된 이메일로 주소록에 새로 등록했습니다.
+    {% elif view.contact.action == "created" %}주소록에 새로 등록했습니다.
     {% else %}아직 확정되지 않았습니다.{% endif %}
 </p>
 
@@ -60,16 +110,107 @@
         {% endfor %}
     </tbody>
 </table>
-<p class="muted">검수 점수는 4점 이상이면 발송하고, 아니면 보완 후 다시 검수합니다(보완은 최대 2번).</p>
+<p class="muted">검수 점수는 4점 이상이면 발송 승인 단계로 가고, 아니면 보완 후 다시 검수합니다(보완은 최대 2번).</p>
 {% else %}
 <p class="muted">검수 이력이 아직 없습니다.</p>
 {% endif %}
 
 <h2>실행 단계</h2>
 <ol>
-    {% for s in view.steps %}<li>{{ s.node|node_label }} <span class="muted">(단계 {{ s.step }})</span></li>
+    {% for s in view.steps %}<li>{{ s.node|node_label }} <span class="muted">(단계 {{ s.step }}{% if s.status == "waiting" %}, 확인 대기{% endif %})</span></li>
     {% endfor %}
 </ol>
 
 <p><a href="/">처음으로</a> · <span class="muted">실행 번호: {{ view.thread_id }}</span></p>
+
+{% if view.status == "waiting" and view.ask %}
+<script>
+    const panel = document.getElementById("panel");
+    const panelStatus = document.getElementById("panel-status");
+    const panelProgress = document.getElementById("panel-progress");
+    const threadId = panel.dataset.thread;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    function setBusy(busy) {
+        panel.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
+    }
+
+    // 폼에서 서버가 기다리는 모양(JSON)의 답을 만든다.
+    function buildAnswer(form, kind) {
+        const data = new FormData(form);
+        switch (form.dataset.answer) {
+            case "pick_contact":
+                return { kind: "pick_contact", id: Number(data.get("id")) };
+            case "enter_email":
+                return { kind: "enter_email", email: String(data.get("email")) };
+            default:
+                if (kind === "enter_email") {
+                    return { kind: "enter_email", email: String(data.get("email")) };
+                }
+                if (kind === "edit") {
+                    return { kind: "edit", subject: String(data.get("subject")), body: String(data.get("body")) };
+                }
+                return { kind: kind };
+        }
+    }
+
+    async function send(answer) {
+        setBusy(true);
+        panelStatus.textContent = "처리 중입니다...";
+        try {
+            const res = await fetch("/v1/voice-mail/" + encodeURIComponent(threadId) + "/resume", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(answer),
+            });
+            if (res.status !== 202) {
+                const text = await res.text();
+                let message = text;
+                try { message = JSON.parse(text).error || text; } catch (e) { /* JSON이 아닌 응답은 글 그대로 */ }
+                panelStatus.textContent = "보내지 못했습니다: " + message;
+                setBusy(false);
+                return;
+            }
+            // 이어서 실행되는 동안 진행을 보여 주고, 멈추면(끝, 다시 대기, 실패) 화면을 새로 읽는다.
+            while (true) {
+                await sleep(1000);
+                const r = await fetch("/v1/voice-mail/" + encodeURIComponent(threadId) + "/progress");
+                if (!r.ok) {
+                    panelStatus.textContent = "진행 상황을 읽지 못했습니다. (" + r.status + ")";
+                    setBusy(false);
+                    return;
+                }
+                const p = await r.json();
+                panelProgress.replaceChildren(...p.progress.map((line) => {
+                    const li = document.createElement("li");
+                    li.textContent = line;
+                    return li;
+                }));
+                if (p.state !== "running") {
+                    if (p.state === "failed") {
+                        panelStatus.textContent = "실패: " + p.error + " (같은 화면에서 다시 답할 수 있습니다.)";
+                        setBusy(false);
+                        return;
+                    }
+                    location.reload();
+                    return;
+                }
+            }
+        } catch (err) {
+            panelStatus.textContent = "서버에 연결하지 못했습니다: " + err;
+            setBusy(false);
+        }
+    }
+
+    panel.querySelectorAll("form").forEach((form) => {
+        form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            send(buildAnswer(form, null));
+        });
+        form.querySelectorAll("button[data-kind]").forEach((button) => {
+            button.addEventListener("click", () => send(buildAnswer(form, button.dataset.kind)));
+        });
+    });
+</script>
+{% endif %}
 {% endblock %}
