@@ -6,18 +6,22 @@ use crate::llm::Llm;
 use crate::prompts::Prompts;
 use crate::voicemail::contacts::ContactStore;
 use crate::voicemail::graph::build_graph;
+use crate::voicemail::llm_nodes::MAX_AUDIO_BYTES;
 use crate::voicemail::progress::describe;
 use crate::voicemail::state::{Answer, Ask, Evaluation, VoiceMailState};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
+use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // 보관함 타입 (실행 하나의 진행 기록)
 #[derive(Default)]
@@ -61,6 +65,10 @@ where
     Router::new()
         .route("/v1/voice-mail/process", post(process::<A, T, C, P>))
         .route("/v1/voice-mail/start", post(start_run::<A, T, C, P>))
+        .route(
+            "/v1/voice-mail/upload", 
+            post(upload::<A, T, C, P>).layer(DefaultBodyLimit::max(MAX_AUDIO_BYTES)),
+        )
         .route("/v1/voice-mail/{thread_id}/resume", post(resume_run::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/progress", get(progress::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/history", get(history::<A, T, C, P>))
@@ -127,6 +135,77 @@ fn resolve_audio(dir: &FsPath, requested: &str) -> Option<PathBuf> {
         return None;
     }
     Some(dir.join(p))
+}
+
+// 올라온 음성 파일의 Content-Type에서 저장할 확장자 선택
+// (참고)브라우저 녹음은 크롬 webm, 파이어폭스 ogg, 사파리 mp4
+fn ext_for(content_type: &str) -> Option<&'static str> {
+    let mime = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "audio/webm" => Some("webm"),
+        "audio/ogg" => Some("ogg"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/aac" => Some("aac"),
+        "audio/flac" => Some("flac"),
+        _ => None,
+    }
+}
+
+// POST /v1/voice-mail/upload
+// 본문이 음성 파일 그대로(원본 바이트) 받아 서버가 이름을 정한다.
+#[derive(Serialize)]
+struct  UploadResponse {
+    audio_path: String,
+}
+
+async  fn upload<A, T, C, P>(
+    State(st): State<Arc<AppState<A, T, C, P>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> std::result::Result<(StatusCode, Json<UploadResponse>), ApiError>
+where 
+    A: Llm + 'static,
+    T: Llm + 'static,
+    C: ContactStore + 'static,
+    P: Checkpointer + Clone + 'static,
+{
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(ext) = ext_for(content_type) else {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type이 audio/webm, ogg, wav, mpeg, mp4, aac, flac 중 하나여야 합니다.",
+        ));
+    };
+    if body.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "빈 파일입니다."));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR,
+        e.to_string()))?
+        .as_nanos();
+    let name = format!("upload-{nanos}.{ext}");
+    let io_err = |e: std::io::Error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("파일을 저장하지 못했습니다.: {e}"),
+        )
+    };
+    std::fs::create_dir_all(&st.audio_dir).map_err(io_err)?;
+    // 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 실패한다.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(st.audio_dir.join(&name))
+        .map_err(io_err)?;
+    file.write_all(&body).map_err(io_err)?;
+
+    Ok((StatusCode::CREATED, Json(UploadResponse { audio_path: name })))
 }
 
 // 응답 모양
@@ -1072,6 +1151,79 @@ mod tests {
         assert_eq!(resume(&base, "r6", json!({"kind": "approve"})).await.0, 202);
         wait_finished(&base, "r6").await;
         assert_eq!(resume(&base, "r6", json!({"kind": "approve"})).await.0, 409);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+        // ---- 음성 파일 업로드 ----
+
+    #[test]
+    fn content_type_decides_the_extension() {
+        assert_eq!(ext_for("audio/webm;codecs=opus"), Some("webm")); // 파라미터는 버린다.
+        assert_eq!(ext_for("Audio/WAV"), Some("wav"));
+        assert_eq!(ext_for("audio/mp4"), Some("m4a"));
+        assert_eq!(ext_for("audio/ogg; codecs=opus"), Some("ogg"));
+        for bad in ["", "text/html", "video/webm", "application/octet-stream"] {
+            assert_eq!(ext_for(bad), None, "{bad}");
+        }
+    }
+
+    async fn upload_bytes(base: &str, content_type: Option<&str>, body: Vec<u8>) -> (u16, Value) {
+        let mut req = reqwest::Client::new().post(format!("{base}/v1/voice-mail/upload"));
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        let resp = req.body(body).send().await.unwrap();
+        // 413처럼 JSON이 아닌 응답은 글 그대로 담아 돌려준다.
+        let code = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (code, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    #[tokio::test]
+    async fn uploaded_file_is_saved_under_a_server_chosen_name_and_can_be_processed() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT], &[GOOD], &[("김대리", "kim@example.com")]).await;
+        let (code, resp) =
+            upload_bytes(&base, Some("audio/webm;codecs=opus"), vec![1, 2, 3, 4]).await;
+        assert_eq!(code, 201);
+        let name = resp["audio_path"].as_str().unwrap().to_string();
+        assert!(name.starts_with("upload-") && name.ends_with(".webm"), "{name}");
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), [1, 2, 3, 4]);
+
+        // 받은 이름을 그대로 실행에 쓸 수 있다.
+        let body = json!({"thread_id": "up1", "audio_path": name});
+        let (code, resp) = post_process(&base, body).await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["result"]["ask"]["kind"], "approve_mail");
+
+        // 첫 화면 목록에도 나온다.
+        let (_, _, html) = get_page(&base, "/").await;
+        assert!(html.contains(&format!("<option value=\"{name}\">")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn two_uploads_never_share_a_name() {
+        let (base, _saver, dir) = start(&[], &[], &[]).await;
+        let a = upload_bytes(&base, Some("audio/wav"), vec![1]).await.1;
+        let b = upload_bytes(&base, Some("audio/wav"), vec![2]).await.1;
+        assert_ne!(a["audio_path"], b["audio_path"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_what_it_cannot_accept() {
+        let (base, _saver, dir) = start(&[], &[], &[]).await;
+        // 지원하지 않는 종류, 종류 없음
+        assert_eq!(upload_bytes(&base, Some("text/html"), vec![1]).await.0, 415);
+        assert_eq!(upload_bytes(&base, None, vec![1]).await.0, 415);
+        // 빈 파일
+        assert_eq!(upload_bytes(&base, Some("audio/wav"), vec![]).await.0, 400);
+        // 너무 큰 파일
+        let big = vec![0u8; MAX_AUDIO_BYTES + 1];
+        assert_eq!(upload_bytes(&base, Some("audio/wav"), big).await.0, 413);
+        // 거절된 것은 저장하지 않는다. (처음에 있던 memo.wav 하나뿐)
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -2,9 +2,8 @@
 {% block title %}음성 메일 만들기{% endblock %}
 {% block content %}
 <h1>음성 메모로 업무 메일 만들기</h1>
-<p>서버의 음성 폴더에 있는 파일을 골라 실행합니다. 모델을 여러 번 부르므로 수십 초 걸릴 수 있고, 진행 상황이 1초마다 갱신됩니다.</p>
+<p>서버의 음성 폴더에 있는 파일을 고르거나, 새로 올리거나 녹음해서 실행합니다. 모델을 여러 번 부르므로 수십 초 걸릴 수 있고, 진행 상황이 1초마다 갱신됩니다.</p>
 
-{% if files %}
 <form id="run" class="card">
     <p>
         <label for="audio">음성 파일</label><br>
@@ -13,12 +12,20 @@
             {% endfor %}
         </select>
     </p>
-    <button id="go" type="submit">메일 만들기</button>
+    <button id="go" type="submit"{% if not files %} disabled{% endif %}>메일 만들기</button>
+    {% if not files %}<span class="muted">음성 폴더에 파일이 없습니다. 아래에서 올리거나 녹음하세요.</span>{% endif %}
 </form>
-{% else %}
-<p class="banner warn" role="alert">음성 폴더에 음성 파일(wav, mp3, m4a, aac, ogg, flac)이 없습니다. 서버의 음성 폴더(AUDIO_DIR)에 파일을 넣고
-    새로고침하세요.</p>
-{% endif %}
+
+<section class="card" aria-label="음성 올리기">
+    <h2>새 음성 올리기</h2>
+    <p><label>파일 고르기 (wav, mp3, m4a, aac, ogg, flac, webm; 14MB까지) <input id="pick" type="file"
+                accept="audio/*"></label></p>
+    <p>
+        <button id="rec" type="button">녹음 시작</button>
+        <span class="muted">마이크 허용이 필요합니다. 끝내면 바로 올라가고 위 목록에서 고른 상태가 됩니다.</span>
+    </p>
+    <p id="upload-status" role="status" aria-live="polite"></p>
+</section>
 
 <p id="status" role="status" aria-live="polite"></p>
 <ol id="progress"></ol>
@@ -34,6 +41,70 @@
         const progress = document.getElementById("progress");
         const button = document.getElementById("go");
         const audio = document.getElementById("audio");
+        const upStatus = document.getElementById("upload-status");
+        const pick = document.getElementById("pick");
+        const rec = document.getElementById("rec");
+
+        // 음성 바이트를 서버에 올리고, 돌려받은 이름을 목록에 넣어 고른 상태로 만든다.
+        async function upload(blob, type) {
+            upStatus.textContent = "올리는 중입니다...";
+            try {
+                const res = await fetch("/v1/voice-mail/upload", {
+                    method: "POST",
+                    headers: { "Content-Type": type },
+                    body: blob,
+                });
+                const text = await res.text();
+                if (res.status !== 201) {
+                    let message = text;
+                    try { message = JSON.parse(text).error || text; } catch (e) { /* 413처럼 JSON이 아닌 응답은 글 그대로 */ }
+                    upStatus.textContent = "올리지 못했습니다: " + message;
+                    return;
+                }
+                const name = JSON.parse(text).audio_path;
+                audio.add(new Option(name, name));
+                audio.value = name;
+                button.disabled = false;
+                upStatus.textContent = "올렸습니다: " + name;
+            } catch (err) {
+                upStatus.textContent = "서버에 연결하지 못했습니다: " + err;
+            }
+        }
+
+        pick.addEventListener("change", () => {
+            const file = pick.files[0];
+            if (file) upload(file, file.type);
+            pick.value = ""; // 같은 파일을 다시 골라도 change가 일어나게 비운다.
+        });
+
+        let recorder = null;
+        rec.addEventListener("click", async () => {
+            if (recorder) { recorder.stop(); return; }
+            if (!navigator.mediaDevices || !window.MediaRecorder) {
+                upStatus.textContent = "이 브라우저는 녹음을 지원하지 않습니다. 파일로 올려 주세요.";
+                return;
+            }
+            let stream;
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            } catch (err) {
+                upStatus.textContent = "마이크를 쓸 수 없습니다: " + err.message;
+                return;
+            }
+            const chunks = [];
+            recorder = new MediaRecorder(stream);
+            recorder.ondataavailable = (e) => chunks.push(e.data);
+            recorder.onstop = () => {
+                stream.getTracks().forEach((t) => t.stop()); // 마이크 표시등을 끈다.
+                const type = recorder.mimeType; // 브라우저마다 다르다. (webm, ogg, mp4)
+                recorder = null;
+                rec.textContent = "녹음 시작";
+                upload(new Blob(chunks, { type }), type);
+            };
+            recorder.start();
+            rec.textContent = "녹음 끝내고 올리기";
+            upStatus.textContent = "녹음 중입니다...";
+        });
 
         // 시작만 요청하고, 1초마다 진행을 물어 목록을 갱신한다.
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

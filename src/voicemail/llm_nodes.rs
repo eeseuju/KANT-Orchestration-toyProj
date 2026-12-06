@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 
 // 요청 전체가 20MB를 넘으면 안 되기 때문에 base64 기준으로 원본은 14MB까지만 받는다.
-const MAX_AUDIO_BYTES: usize = 14 * 1024 * 1024;
+pub(crate) const MAX_AUDIO_BYTES: usize = 14 * 1024 * 1024;
 
 // 모델 답을 JSON으로 읽지 못했을 때 같은 노드를 다시 실행하는 최대 횟수
 pub const MAX_PARSE_RETRIES: u8 = 1;
@@ -71,8 +71,9 @@ pub(crate) fn mime_for(path: &str) -> Result<&'static str> {
         "aac" => Ok("audio/aac"),
         "ogg" => Ok("audio/ogg"),
         "flac" => Ok("audio/flac"),
+        "webm" => Ok("audio/webm"),
         _ => Err(format!(
-            "지원하지 않는 음성 형식입니다: '{path}' (wav, mp3, m4a, aac, ogg, flac)"
+            "지원하지 않는 음성 형식입니다: '{path}' (wav, mp3, m4a, aac, ogg, flac, webm)"
         )
         .into()),
     }

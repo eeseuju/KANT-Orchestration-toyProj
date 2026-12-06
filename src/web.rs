@@ -167,6 +167,18 @@ mod tests {
     }
 
     #[test]
+    fn index_page_has_the_upload_controls_and_waits_for_a_file_when_the_folder_is_empty() {
+        let empty = page("index.html", context! { files => Vec::<String>::new() });
+        assert!(empty.contains(r#"type="file""#));
+        assert!(empty.contains(r#"id="rec""#));
+        assert!(empty.contains(r#"id="go" type="submit" disabled"#)); // 올리기 전에는 실행할 수 없다.
+
+        let some = page("index.html", context! { files => vec!["memo.wav"] });
+        assert!(some.contains(r#"type="file""#));
+        assert!(!some.contains(r#"id="go" type="submit" disabled"#));
+    }
+
+    #[test]
     fn mail_page_shows_the_mail_and_the_simulation_notice() {
         let html = page("mail.html", context! { view => view("done") });
         assert!(html.contains("kim@example.com"));
