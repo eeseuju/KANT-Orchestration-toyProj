@@ -126,7 +126,7 @@
         {% if view.discarded %}
         <p class="note off" role="status"><strong>폐기됨</strong> · 사용자가 이 메일을 보내지 않기로 했습니다. 발송 기록이 없습니다.</p>
         {% elif view.status == "done" and view.final_mail.result_message %}
-        <p class="note sim" role="note"><strong>시뮬레이션</strong> · {{ view.final_mail.result_message }}</p>
+        <p class="note sim" role="note"><strong>시뮬레이션</strong> · {# 받는 사람 이메일은 위 카드에 이미 있으므로 메시지 끝의 ": 이메일"은 뺀다 (예전 기록 포함) #}{{ view.final_mail.result_message|replace(": " ~ view.final_mail.to_email, "") }}</p>
         {% endif %}
 
         {% if view.transcript %}

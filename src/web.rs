@@ -274,6 +274,7 @@ mod tests {
         assert!(html.contains("kim@example.com"));
         assert!(html.contains("내일 3시 회의 가능하신지요."));
         assert!(html.contains("실제로 보내지는 않았어요"));
+        assert!(html.contains("실제 발송 아님)</p>")); // 노란 바에는 이메일이 붙지 않는다
         assert!(html.contains("주소록에 있던 연락처"));
         assert!(html.contains("2점") && html.contains("5점")); // 검수 이력
         assert!(html.contains("기한이 없습니다"));
