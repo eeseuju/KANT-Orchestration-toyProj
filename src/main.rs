@@ -35,6 +35,7 @@ async fn run() -> Result<()> {
         "서버 시작: http://{addr} (음성 폴더: {})",
         audio_dir.display()
     );
+    // shortcut: Ctrl+C로 바로 꺼져 진행 중인 요청을 기다리지 않는다. 운영하려면 with_graceful_shutdown을 쓴다.
     axum::serve(listener, router(state)).await?;
     Ok(())
 }

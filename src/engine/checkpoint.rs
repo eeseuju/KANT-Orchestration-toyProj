@@ -39,7 +39,7 @@ impl Checkpointer for MemorySaver {
     }
     async fn load_latest(&self, thread_id: &str) -> Result<Option<Checkpoint>> {
         let items = self.items.lock().unwrap();
-        Ok(items.iter().filter(|c| c.thread_id == thread_id).last().cloned())
+        Ok(items.iter().rfind(|c| c.thread_id == thread_id).cloned())
     }
     async fn list(&self, thread_id: &str) -> Result<Vec<Checkpoint>> {
         let items = self.items.lock().unwrap();

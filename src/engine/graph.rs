@@ -92,6 +92,12 @@ impl<S: State> StateGraph<S> {
     }
 }
 
+impl<S: State> Default for StateGraph<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct CompiledGraph<S: State, C: Checkpointer> {
     nodes: HashMap<String, NodeFn<S>>,
     routers: HashMap<String, RouterFn<S>>,
