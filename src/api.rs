@@ -21,7 +21,6 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // 보관함 타입 (실행 하나의 진행 기록)
 #[derive(Default)]
@@ -184,12 +183,6 @@ where
     if body.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "빈 파일입니다."));
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR,
-        e.to_string()))?
-        .as_nanos();
-    let name = format!("upload-{nanos}.{ext}");
     let io_err = |e: std::io::Error| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -197,15 +190,25 @@ where
         )
     };
     std::fs::create_dir_all(&st.audio_dir).map_err(io_err)?;
-    // 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 실패한다.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(st.audio_dir.join(&name))
-        .map_err(io_err)?;
+    // 이름은 서버가 받은 때의 날짜와 시각(서버 컴퓨터 시간)으로 정한다.
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let (name, mut file) = create_unique(&st.audio_dir, &stamp, ext).map_err(io_err)?;
     file.write_all(&body).map_err(io_err)?;
 
     Ok((StatusCode::CREATED, Json(UploadResponse { audio_path: name })))
+}
+
+// "<stamp>.<ext>"로 새 파일을 만든다. 같은 이름이 있으면 덮어쓰지 않고 -2, -3...을 붙여 다시 시도한다.
+fn create_unique(dir: &FsPath, stamp: &str, ext: &str) -> std::io::Result<(String, std::fs::File)> {
+    for n in 1..=100 {
+        let name = if n == 1 { format!("{stamp}.{ext}") } else { format!("{stamp}-{n}.{ext}") };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
+            Ok(file) => return Ok((name, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "같은 시각의 파일이 너무 많습니다."))
 }
 
 // 응답 모양
@@ -1187,7 +1190,12 @@ mod tests {
             upload_bytes(&base, Some("audio/webm;codecs=opus"), vec![1, 2, 3, 4]).await;
         assert_eq!(code, 201);
         let name = resp["audio_path"].as_str().unwrap().to_string();
-        assert!(name.starts_with("upload-") && name.ends_with(".webm"), "{name}");
+        // 이름은 "2026-12-06_20-46-31.webm" 모양의 날짜와 시각이다.
+        let stem = name.strip_suffix(".webm").unwrap_or(&name);
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(stem, "%Y-%m-%d_%H-%M-%S").is_ok(),
+            "{name}"
+        );
         assert_eq!(std::fs::read(dir.join(&name)).unwrap(), [1, 2, 3, 4]);
 
         // 받은 이름을 그대로 실행에 쓸 수 있다.
@@ -1208,6 +1216,24 @@ mod tests {
         let a = upload_bytes(&base, Some("audio/wav"), vec![1]).await.1;
         let b = upload_bytes(&base, Some("audio/wav"), vec![2]).await.1;
         assert_ne!(a["audio_path"], b["audio_path"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn same_second_gets_a_numbered_name_and_nothing_is_overwritten() {
+        let dir = std::env::temp_dir().join(format!("vm-unique-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut names = vec![];
+        for body in [b"a", b"b", b"c"] {
+            let (name, mut f) = create_unique(&dir, "2026-12-06_20-46-31", "wav").unwrap();
+            f.write_all(body).unwrap();
+            names.push(name);
+        }
+        assert_eq!(
+            names,
+            ["2026-12-06_20-46-31.wav", "2026-12-06_20-46-31-2.wav", "2026-12-06_20-46-31-3.wav"]
+        );
+        assert_eq!(std::fs::read(dir.join(&names[0])).unwrap(), b"a");
         std::fs::remove_dir_all(dir).ok();
     }
 
