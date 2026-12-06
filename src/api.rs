@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, hash_map::Entry};
@@ -40,6 +40,21 @@ enum Outcome {
 
 // thread_id별 실행 기록 모음
 pub type Runs = Arc<Mutex<HashMap<String, Run>>>;
+
+// 이 서버가 켜져 있는 동안 알고 있는 실행의 모습 (실행기록 화면용)
+pub(crate) enum Live {
+    Unknown, // 모르거나(서버를 다시 켠 뒤) 사람 대기·끝남처럼 저장된 기록으로 충분한 경우
+    Running,
+    Failed(String),
+}
+
+pub(crate) fn live(runs: &Runs, thread_id: &str) -> Live {
+    match runs.lock().unwrap().get(thread_id).map(|r| &r.outcome) {
+        Some(Outcome::Running) => Live::Running,
+        Some(Outcome::Failed(e)) => Live::Failed(e.clone()),
+        _ => Live::Unknown,
+    }
+}
 
 //서버 요청시마다 쓰는 도구 모음
 pub struct AppState<A, T, C, P> {
@@ -71,6 +86,7 @@ where
         .route("/v1/voice-mail/{thread_id}/resume", post(resume_run::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/progress", get(progress::<A, T, C, P>))
         .route("/v1/voice-mail/{thread_id}/history", get(history::<A, T, C, P>))
+        .route("/v1/voice-mail/{thread_id}", delete(delete_run::<A, T, C, P>))
         .merge(crate::web::routes()) // 화면용
         .with_state(Arc::new(state))
 }
@@ -244,6 +260,7 @@ pub(crate) struct HistoryView {
     evaluations: Vec<Evaluation>,
     final_mail: MailView,
     contact: ContactView,
+    transcript: String, // 모델이 받아 적은 말 (화면의 녹취록)
     ask: Option<Ask>,
     discarded: bool,
 }
@@ -280,6 +297,7 @@ pub(crate) async fn load_view<P: Checkpointer>(saver: &P, thread_id: &str) -> Re
             email: s.recipient_email, 
             action: s.contact_action,
         },
+        transcript: s.transcript,
         ask: s.ask,
         discarded: s.discarded,
     }))
@@ -619,6 +637,45 @@ where
     }
 }
 
+// DELETE /v1/voice-mail/{thread_id}
+// 실행 하나의 기록을 지운다. 지금 돌고 있는 실행은 지울 수 없다. (돌다가 다시 저장해 되살아나기 때문)
+async fn delete_run<A, T, C, P>(
+    State(st): State<Arc<AppState<A, T, C, P>>>,
+    Path(thread_id): Path<String>,
+) -> std::result::Result<StatusCode, ApiError>
+where
+    A: Llm + 'static,
+    T: Llm + 'static,
+    C: ContactStore + 'static,
+    P: Checkpointer + Clone + 'static,
+{
+    if !valid_thread_id(&thread_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "thread_id는 영문, 숫자, 하이픈, 언더바, 1~64자 이내여야 합니다.",
+        ));
+    }
+    if st.saver.load_latest(&thread_id).await?.is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("thread_id '{thread_id}'의 기록이 없습니다."),
+        ));
+    }
+    {
+        // 돌고 있는지 확인과 진행 기록 지우기를 한 번에 한다.
+        let mut map = st.runs.lock().unwrap();
+        if matches!(map.get(&thread_id).map(|r| &r.outcome), Some(Outcome::Running)) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "실행 중이라 지울 수 없습니다. 끝난 뒤에 다시 시도해 주세요.",
+            ));
+        }
+        map.remove(&thread_id);
+    }
+    st.saver.delete_thread(&thread_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,7 +738,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("vm-api-{nanos}"));
+        // 시각만으로는 동시에 시작한 테스트끼리 같은 폴더를 쓸 수 있어 번호를 덧붙인다.
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vm-api-{nanos}-{seq}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("memo.wav"), [0u8; 16]).unwrap();
 
@@ -841,7 +901,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(kind.starts_with("text/html"));
         assert!(html.contains("<option value=\"memo.wav\">"));
-        assert!(html.contains("<form"));
+        assert!(html.contains(r#"id="rec""#));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -859,7 +919,62 @@ mod tests {
         assert!(kind.starts_with("text/html"));
         assert!(html.contains("kim@example.com"));
         assert!(html.contains("내일 3시 회의 가능하신지요."));
-        assert!(html.contains("실제로 발송되지 않았습니다"));
+        assert!(html.contains("실제로 보내지는 않았어요"));
+        assert!(html.contains("내일 3시 회의 확인")); // 녹취록(전사문)
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn runs_page_shows_every_run_with_its_state() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT, EXTRACT, EXTRACT], &[GOOD, GOOD, GOOD], &[("김대리", "kim@example.com")]).await;
+        for id in ["sent1", "wait1", "drop1"] {
+            let body = json!({"thread_id": id, "audio_path": "memo.wav"});
+            assert_eq!(post_process(&base, body).await.0, 200);
+        }
+        for (id, kind) in [("sent1", "approve"), ("drop1", "discard")] {
+            assert_eq!(resume(&base, id, json!({"kind": kind})).await.0, 202);
+            wait_finished(&base, id).await;
+        }
+
+        let (code, _, html) = get_page(&base, "/runs").await;
+        assert_eq!(code, 200);
+        for (id, key) in [("sent1", "sent"), ("wait1", "waiting"), ("drop1", "discarded")] {
+            assert!(html.contains(&format!("/mail/{id}")), "{id} 줄이 없다");
+            assert!(html.contains(&format!(r#"data-status="{key}""#)), "{key} 상태가 없다");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    async fn delete_run(base: &str, thread_id: &str) -> u16 {
+        let resp = reqwest::Client::new()
+            .delete(format!("{base}/v1/voice-mail/{thread_id}"))
+            .send()
+            .await
+            .unwrap();
+        resp.status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_history_and_frees_the_thread_id() {
+        let (base, _saver, dir) =
+            start(&[EXTRACT, EXTRACT], &[GOOD, GOOD], &[("김대리", "kim@example.com")]).await;
+        let body = json!({"thread_id": "d1", "audio_path": "memo.wav"});
+        assert_eq!(post_process(&base, body.clone()).await.0, 200); // 승인 대기 중인 기록도 지울 수 있다
+
+        assert_eq!(delete_run(&base, "d1").await, 204);
+        assert_eq!(get_history(&base, "d1").await.0, 404);
+        let (_, _, html) = get_page(&base, "/runs").await;
+        assert!(!html.contains("/mail/d1"));
+        let again = post_process(&base, body).await; assert_eq!(again.0, 200, "{:?}", again.1); // 같은 번호로 다시 시작할 수 있다
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_unknown_and_bad_ids() {
+        let (base, _saver, dir) = start(&[], &[], &[]).await;
+        assert_eq!(delete_run(&base, "nope").await, 404);
+        assert_eq!(delete_run(&base, "a.b").await, 400);
         std::fs::remove_dir_all(dir).ok();
     }
 

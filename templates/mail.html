@@ -1,133 +1,199 @@
 {% extends "base.html" %}
-{% block title %}보낸 메일함 - {{ view.final_mail.subject }}{% endblock %}
+{% block title %}{% if view.final_mail.subject %}{{ view.final_mail.subject }} - {% endif %}음성 메일 에이전트{% endblock %}
+{% block page %}page-mail{% endblock %}
 {% block content %}
-<h1>보낸 메일함</h1>
+{% set asking = view.status == "waiting" and view.ask %}
+{% set kind = view.ask.kind if asking else "" %}
 
-{% if view.discarded %}
-<p class="banner warn" role="status"><strong>폐기됨:</strong> 사용자가 이 메일을 보내지 않기로 했습니다. 발송 기록이 없습니다.</p>
+{% if asking %}
+<div class="head"><i class="dot dot-peach"></i>
+    <div>
+        {% if kind == "approve_mail" %}
+        <h1>확인해 주세요</h1>
+        <p class="sub">초안을 읽어 보고, 보낼지 정해 주세요. 고치고 싶으면 "고쳐서 승인"을 누르세요.</p>
+        {% elif kind == "confirm_contact" %}
+        <h1>새 연락처인가요?</h1>
+        <p class="sub">주소록에 '{{ view.contact.name }}'이(가) 없어요. 음성에서 들은 이메일 &lt;{{ view.ask.email }}&gt;(으)로 저장하고 이어갈까요?
+            이메일이 틀렸다면 고쳐서 저장할 수 있어요.</p>
+        {% elif kind == "enter_email" %}
+        <h1>이메일이 필요해요</h1>
+        <p class="sub">주소록에 '{{ view.contact.name }}'이(가) 없고 음성에서도 이메일을 알 수 없어요. 입력하면 주소록에 새로 등록하고 이어서 진행해요.</p>
+        {% else %}
+        <h1>누구에게 보낼까요?</h1>
+        <p class="sub">주소록에 '{{ view.contact.name }}'이(가) 여러 명 있어요.</p>
+        {% endif %}
+    </div>
+</div>
+{% elif view.discarded %}
+<div class="head"><i class="dot dot-gray"></i>
+    <div>
+        <h1>보내지 않았어요</h1>
+        <p class="sub">이 메일은 발송 기록이 없어요.</p>
+    </div>
+</div>
 {% elif view.status == "done" %}
-<p class="banner sim" role="note"><strong>시뮬레이션:</strong> 이 메일은 실제로 발송되지 않았습니다. 서버 콘솔에 기록만 남겼습니다.</p>
-{% elif view.status == "waiting" %}
-<p class="banner warn" role="status"><strong>확인 대기 중:</strong> 사람의 확인이 필요해서 멈춰 있습니다. 아래에서 답하면 이어서 실행합니다.</p>
+<div class="head"><i class="dot dot-green"></i>
+    <div>
+        <h1>메일이 준비됐어요</h1>
+        <p class="sub">실제로 보내지는 않았어요. 서버 콘솔에 기록만 남겼어요.</p>
+    </div>
+</div>
 {% else %}
-<p class="banner warn" role="alert">이 실행은 아직 끝나지 않았습니다(실패했거나 진행 중입니다). 아래는 지금까지 저장된 내용입니다.</p>
+<div class="head"><i class="dot dot-gray"></i>
+    <div>
+        <h1>아직 끝나지 않았어요</h1>
+        <p class="sub">이 실행은 실패했거나 진행 중이에요. 아래는 지금까지 저장된 내용이에요.</p>
+    </div>
+</div>
 {% endif %}
 
-{% if view.status == "waiting" and view.ask %}
-<section class="card" id="panel" data-thread="{{ view.thread_id }}" aria-label="사람의 확인">
-    <h2>확인이 필요합니다</h2>
+<div class="cols">
+    <div>
+        <article class="mail" id="mail" aria-label="메일 내용">
+            <dl>
+                <dt>받는 사람</dt>
+                <dd>{{ view.final_mail.to_name }}
+                    {% if view.final_mail.to_email %}<span class="muted">&lt;{{ view.final_mail.to_email }}&gt;</span>
+                    {% elif kind == "confirm_contact" %}<span class="muted">(이메일 확인 중)</span>
+                    {% else %}<span class="muted">(이메일 미확정)</span>{% endif %}</dd>
+                <dt>제목</dt>
+                <dd><span id="subj-view">{{ view.final_mail.subject }}</span>
+                    {% if kind == "approve_mail" %}<input id="subj-edit" type="text" name="subject" form="ask-form"
+                        value="{{ view.final_mail.subject }}" aria-label="제목" hidden>{% endif %}</dd>
+            </dl>
+            <div class="body" id="body-view">{{ view.final_mail.body }}</div>
+            {% if kind == "approve_mail" %}
+            <textarea id="body-edit" name="body" form="ask-form" aria-label="본문"
+                hidden>{{ view.final_mail.body }}</textarea>
+            <p class="editing-hint" id="hint" hidden>제목과 본문을 직접 고칠 수 있어요. 고친 내용 그대로 승인돼요.</p>
+            {% endif %}
+        </article>
 
-    {% if view.ask.kind == "choose_contact" %}
-    <p>주소록에 '{{ view.contact.name }}'이(가) 여러 명 있습니다. 누구에게 보낼까요?</p>
-    <form data-answer="pick_contact">
-        {% for c in view.ask.candidates %}
-        <p><label><input type="radio" name="id" value="{{ c.id }}" {% if loop.first %}checked{% endif %}>
-                {{ c.name }} &lt;{{ c.email }}&gt;</label></p>
-        {% endfor %}
-        <button type="submit">이 사람에게 보내기</button>
-    </form>
+        {% if asking %}
+        <section class="ask" id="panel" data-thread="{{ view.thread_id }}" aria-label="사람의 확인">
+            {% if kind == "choose_contact" %}
+            <form id="ask-form" data-answer="pick_contact">
+                <div class="choices">
+                    {% for c in view.ask.candidates %}
+                    <label><input type="radio" name="id" value="{{ c.id }}" {% if loop.first %}checked{% endif %}>
+                        {{ c.name }} &lt;{{ c.email }}&gt;</label>
+                    {% endfor %}
+                </div>
+                <div class="acts">
+                    <button class="act" type="submit">이 사람에게 보내기</button>
+                </div>
+            </form>
 
-    {% elif view.ask.kind == "enter_email" %}
-    <p>주소록에 '{{ view.contact.name }}'이(가) 없고 음성에서도 이메일을 알 수 없습니다. 이메일을 입력하면 주소록에 새로 등록하고 이어서 진행합니다.</p>
-    <form data-answer="enter_email">
-        <p><label>이메일 <input type="email" name="email" required placeholder="name@example.com"></label></p>
-        <button type="submit">등록하고 계속</button>
-    </form>
+            {% elif kind == "enter_email" %}
+            <form id="ask-form" data-answer="enter_email">
+                <div class="field"><label>이메일<br><input type="email" name="email" required
+                            placeholder="name@example.com"></label></div>
+                <div class="acts">
+                    <button class="act" type="submit">등록하고 계속</button>
+                </div>
+            </form>
 
-    {% elif view.ask.kind == "confirm_contact" %}
-    <p>주소록에 '{{ view.contact.name }}'이(가) 없습니다. 음성에서 들은 이메일 &lt;{{ view.ask.email }}&gt;(으)로 새 연락처를 저장하고 이어서 진행할까요? 이메일이 틀렸다면 고쳐서 저장할 수 있습니다.</p>
-    <form data-answer="confirm_contact">
-        <p><label>이메일 <input type="email" name="email" value="{{ view.ask.email }}" size="40"></label></p>
-        <button type="button" data-kind="approve">저장하고 계속</button>
-        <button type="button" data-kind="enter_email">고쳐서 저장하고 계속</button>
-        <button type="button" data-kind="discard">저장하지 않고 폐기</button>
-    </form>
+            {% elif kind == "confirm_contact" %}
+            <form id="ask-form" data-answer="confirm_contact">
+                <div class="field"><label>이메일<br><input type="email" name="email" value="{{ view.ask.email }}"></label>
+                </div>
+                <div class="acts">
+                    <button class="act danger" type="button" data-kind="discard">저장 안 하고 폐기</button>
+                    <button class="act quiet" type="button" data-kind="enter_email">고쳐서 저장</button>
+                    <button class="act" type="button" data-kind="approve">저장하고 계속</button>
+                </div>
+            </form>
 
-    {% elif view.ask.kind == "approve_mail" %}
-    <p>아래 메일을 보낼까요? 고쳐서 승인할 수도 있습니다. (이 프로젝트는 실제로 발송하지 않고 콘솔에 기록만 남깁니다.)</p>
-    <form data-answer="approve_mail">
-        <p><label>제목<br><input type="text" name="subject" value="{{ view.final_mail.subject }}" size="60"></label></p>
-        <p><label>본문<br><textarea name="body" rows="8" cols="60">{{ view.final_mail.body }}</textarea></label></p>
-        <button type="button" data-kind="approve">승인</button>
-        <button type="button" data-kind="edit">고쳐서 승인</button>
-        <button type="button" data-kind="discard">폐기</button>
-    </form>
-    {% endif %}
+            {% elif kind == "approve_mail" %}
+            <form id="ask-form" data-answer="approve_mail">
+                <div class="acts" id="acts-view">
+                    <button class="act danger" type="button" data-kind="discard">폐기</button>
+                    <button class="act quiet" type="button" data-edit="on">고쳐서 승인</button>
+                    <button class="act" type="button" data-kind="approve">승인</button>
+                </div>
+                <div class="acts" id="acts-edit" hidden>
+                    <button class="act danger" type="button" data-kind="discard">폐기</button>
+                    <button class="act quiet" type="button" data-edit="off">취소</button>
+                    <button class="act" type="button" data-kind="edit">이 내용으로 승인</button>
+                </div>
+            </form>
+            {% endif %}
 
-    <p id="panel-status" role="status" aria-live="polite"></p>
-    <ol id="panel-progress"></ol>
-</section>
-{% endif %}
+            <p id="panel-status" role="status" aria-live="polite"></p>
+        </section>
+        {% endif %}
 
-<article class="card" aria-label="메일 내용">
-    <dl>
-        <dt>받는 사람</dt>
-        <dd>{{ view.final_mail.to_name }}{% if view.final_mail.to_email %} &lt;{{ view.final_mail.to_email }}&gt;{% else
-            %} (이메일 미확정){% endif %}</dd>
-        <dt>제목</dt>
-        <dd>{{ view.final_mail.subject }}</dd>
-    </dl>
-    <div class="body">{{ view.final_mail.body }}</div>
-</article>
+        {% if view.discarded %}
+        <p class="note off" role="status"><strong>폐기됨</strong> · 사용자가 이 메일을 보내지 않기로 했습니다. 발송 기록이 없습니다.</p>
+        {% elif view.status == "done" and view.final_mail.result_message %}
+        <p class="note sim" role="note"><strong>시뮬레이션</strong> · {{ view.final_mail.result_message }}</p>
+        {% endif %}
 
-{% if view.final_mail.result_message %}
-<p class="banner ok" role="status">{{ view.final_mail.result_message }}</p>
-{% endif %}
+        {% if view.transcript %}
+        <button class="said-btn" id="said-btn" type="button" aria-expanded="false" aria-controls="said">녹취록📝<span
+                aria-hidden="true">+</span></button>
+        <div class="said" id="said" hidden>{{ view.transcript }}</div>
+        {% endif %}
+    </div>
 
-<h2>연락처</h2>
-<p>
-    {{ view.contact.name }}
-    {% if view.contact.email %}&lt;{{ view.contact.email }}&gt;{% endif %}
-    —
-    {% if view.contact.action == "existing" %}주소록에 있던 연락처를 사용했습니다.
-    {% elif view.contact.action == "created" %}주소록에 새로 등록했습니다.
-    {% else %}아직 확정되지 않았습니다.{% endif %}
-</p>
+    <aside class="proc" aria-label="처리 과정">
+        <h2>처리 과정</h2>
+        <h3>연락처</h3>
+        <p>{{ view.contact.name }}{% if view.contact.email %} &lt;{{ view.contact.email }}&gt;{% endif %}<br>
+            <span class="muted">{% if view.contact.action == "existing" %}주소록에 있던 연락처를 사용했습니다.{% elif
+                view.contact.action == "created" %}주소록에 새로 등록했습니다.{% else %}아직 확정되지 않았습니다.{% endif %}</span>
+        </p>
 
-<h2>검수 이력</h2>
-{% if view.evaluations %}
-<table>
-    <thead>
-        <tr>
-            <th scope="col">회차</th>
-            <th scope="col">점수</th>
-            <th scope="col">피드백</th>
-        </tr>
-    </thead>
-    <tbody>
-        {% for e in view.evaluations %}
-        <tr>
-            <td>{{ e.round }}</td>
-            <td>
-                <span
-                    class="{% if e.score >= 4 %}score-good{% elif e.score == 3 %}score-mid{% else %}score-low{% endif %}"
-                    aria-label="5점 만점에 {{ e.score }}점">{% for i in range(e.score) %}★{% endfor %}{% for i in range(5 -
-                    e.score) %}☆{% endfor %}</span>
-                {{ e.score }}점
-            </td>
-            <td>{% if e.feedback %}{{ e.feedback }}{% else %}<span class="muted">(지적 없음)</span>{% endif %}</td>
-        </tr>
-        {% endfor %}
-    </tbody>
-</table>
-<p class="muted">검수 점수는 4점 이상이면 발송 승인 단계로 가고, 아니면 보완 후 다시 검수합니다(보완은 최대 2번).</p>
-{% else %}
-<p class="muted">검수 이력이 아직 없습니다.</p>
-{% endif %}
+        <h3>검수 이력</h3>
+        {% if view.evaluations %}
+        <table>
+            <thead>
+                <tr>
+                    <th scope="col">회차</th>
+                    <th scope="col">점수</th>
+                    <th scope="col">피드백</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for e in view.evaluations %}
+                <tr>
+                    <td>{{ e.round }}</td>
+                    <td>{{ e.score }}점</td>
+                    <td>{% if e.feedback %}{{ e.feedback }}{% else %}<span class="muted">(지적 없음)</span>{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        <p class="muted">※ 4점 이상이면 승인 단계로 가고<br>&nbsp;&nbsp;&nbsp;아니면 보완 후 다시 검수합니다(최대 2번).</p>
+        {% else %}
+        <p class="muted">검수 이력이 아직 없습니다.</p>
+        {% endif %}
+        <p class="runid">[실행 번호 {{ view.thread_id }}]</p>
+    </aside>
+</div>
 
-<h2>실행 단계</h2>
-<ol>
-    {% for s in view.steps %}<li>{{ s.node|node_label }} <span class="muted">(단계 {{ s.step }}{% if s.status == "waiting" %}, 확인 대기{% endif %})</span></li>
-    {% endfor %}
-</ol>
-
-<p><a href="/">처음으로</a> · <span class="muted">실행 번호: {{ view.thread_id }}</span></p>
-
-{% if view.status == "waiting" and view.ask %}
+{% if view.transcript %}
 <script>
-    const panel = document.getElementById("panel");
-    const panelStatus = document.getElementById("panel-status");
-    const panelProgress = document.getElementById("panel-progress");
+    // 녹취록: 닫힌 상태로 시작하는 토글
+    (() => {
+        const btn = document.getElementById("said-btn");
+        const box = document.getElementById("said");
+        btn.addEventListener("click", () => {
+            const on = btn.getAttribute("aria-expanded") !== "true";
+            btn.setAttribute("aria-expanded", on);
+            btn.lastElementChild.textContent = on ? "−" : "+";
+            box.hidden = !on;
+        });
+    })();
+</script>
+{% endif %}
+
+{% if asking %}
+<script>
+    const $ = (id) => document.getElementById(id);
+    const panel = $("panel");
+    const panelStatus = $("panel-status");
+    const form = $("ask-form");
     const threadId = panel.dataset.thread;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -135,8 +201,16 @@
         panel.querySelectorAll("button").forEach((b) => { b.disabled = busy; });
     }
 
+    // 고쳐서 승인: 카드의 제목과 본문이 입력칸으로 바뀐다. 취소하면 처음 내용으로 돌아간다.
+    function setEdit(on) {
+        for (const id of ["subj-view", "body-view", "acts-view"]) $(id).hidden = on;
+        for (const id of ["subj-edit", "body-edit", "hint", "acts-edit"]) $(id).hidden = !on;
+        if (!on) form.reset();
+        if (on) $("body-edit").focus();
+    }
+
     // 폼에서 서버가 기다리는 모양(JSON)의 답을 만든다.
-    function buildAnswer(form, kind) {
+    function buildAnswer(kind) {
         const data = new FormData(form);
         switch (form.dataset.answer) {
             case "pick_contact":
@@ -171,7 +245,7 @@
                 setBusy(false);
                 return;
             }
-            // 이어서 실행되는 동안 진행을 보여 주고, 멈추면(끝, 다시 대기, 실패) 화면을 새로 읽는다.
+            // 이어서 실행되는 동안 지금 하는 일을 보여 주고, 멈추면(끝, 다시 대기, 실패) 화면을 새로 읽는다.
             while (true) {
                 await sleep(1000);
                 const r = await fetch("/v1/voice-mail/" + encodeURIComponent(threadId) + "/progress");
@@ -181,11 +255,7 @@
                     return;
                 }
                 const p = await r.json();
-                panelProgress.replaceChildren(...p.progress.map((line) => {
-                    const li = document.createElement("li");
-                    li.textContent = line;
-                    return li;
-                }));
+                if (p.progress.length) panelStatus.textContent = p.progress[p.progress.length - 1];
                 if (p.state !== "running") {
                     if (p.state === "failed") {
                         panelStatus.textContent = "실패: " + p.error + " (같은 화면에서 다시 답할 수 있습니다.)";
@@ -202,14 +272,15 @@
         }
     }
 
-    panel.querySelectorAll("form").forEach((form) => {
-        form.addEventListener("submit", (event) => {
-            event.preventDefault();
-            send(buildAnswer(form, null));
-        });
-        form.querySelectorAll("button[data-kind]").forEach((button) => {
-            button.addEventListener("click", () => send(buildAnswer(form, button.dataset.kind)));
-        });
+    form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        send(buildAnswer(null));
+    });
+    form.querySelectorAll("button[data-kind]").forEach((button) => {
+        button.addEventListener("click", () => send(buildAnswer(button.dataset.kind)));
+    });
+    form.querySelectorAll("button[data-edit]").forEach((button) => {
+        button.addEventListener("click", () => setEdit(button.dataset.edit === "on"));
     });
 </script>
 {% endif %}

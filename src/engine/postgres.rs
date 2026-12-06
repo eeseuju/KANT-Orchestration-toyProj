@@ -8,6 +8,8 @@ const SELECT_LATEST: &str = "SELECT thread_id, step, node, next_node, status, st
     FROM checkpoints WHERE thread_id = $1 ORDER BY step DESC LIMIT 1";
 const SELECT_ALL: &str = "SELECT thread_id, step, node, next_node, status, state \
     FROM checkpoints WHERE thread_id = $1 ORDER BY step";
+const SELECT_LATEST_OF_ALL: &str = "SELECT DISTINCT ON (thread_id) thread_id, step, node, next_node, status, state \
+    FROM checkpoints ORDER BY thread_id, step DESC";
 
 // 체크포인트를 PostgreSQL에 저장한다. 
 #[derive(Clone)]
@@ -76,5 +78,18 @@ impl Checkpointer for PostgresSaver {
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(to_checkpoint).collect()
+    }
+
+    async fn latest_of_all(&self) -> Result<Vec<Checkpoint>> {
+        let rows = sqlx::query(SELECT_LATEST_OF_ALL).fetch_all(&self.pool).await?;
+        rows.iter().map(to_checkpoint).collect()
+    }
+
+    async fn delete_thread(&self, thread_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM checkpoints WHERE thread_id = $1")
+            .bind(thread_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 }

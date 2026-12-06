@@ -1,180 +1,213 @@
 {% extends "base.html" %}
 {% block title %}음성 메일 만들기{% endblock %}
+{% block page %}page-home{% endblock %}
 {% block content %}
-<h1>음성 메모로 업무 메일 만들기</h1>
-<p>서버의 음성 폴더에 있는 파일을 고르거나, 새로 올리거나 녹음해서 실행합니다. 모델을 여러 번 부르므로 수십 초 걸릴 수 있고, 진행 상황이 1초마다 갱신됩니다.</p>
+<div class="layout">
+    <section>
+        <h1 class="hero-title">말하면,<br>메일이 됩니다.</h1>
+        <p class="lede">받는 사람과 용건을 말해 주세요.<br>초안을 다듬어 메일을 보내기 전에 꼭 물어봅니다.</p>
+        <p id="status" role="status" aria-live="polite"></p>
 
-<form id="run" class="card">
-    <p>
-        <label for="audio">음성 파일</label><br>
-        <select id="audio" name="audio">
-            {% for f in files %}<option value="{{ f }}">{{ f }}</option>
-            {% endfor %}
-        </select>
-    </p>
-    <button id="go" type="submit"{% if not files %} disabled{% endif %}>메일 만들기</button>
-    {% if not files %}<span class="muted">음성 폴더에 파일이 없습니다. 아래에서 올리거나 녹음하세요.</span>{% endif %}
-</form>
+        <div class="actions">
+            <button class="btn" id="go" type="button" disabled>메일 만들기</button>
+            <div class="side">
+                <div class="alt">
+                    <span>저장된 음성 파일이 있나요?</span>
+                    <label class="link" for="pick">파일 불러오기</label>
+                    <input id="pick" type="file" accept="audio/*">
+                </div>
+                <label class="opt"><input id="auto" type="checkbox"> 녹음하거나 올린 뒤 바로 메일 만들기</label>
+            </div>
+        </div>
 
-<section class="card" aria-label="음성 올리기">
-    <h2>새 음성 올리기</h2>
-    <p><label>파일 고르기 (wav, mp3, m4a, aac, ogg, flac, webm; 14MB까지) <input id="pick" type="file"
-                accept="audio/*"></label></p>
-    <p>
-        <button id="rec" type="button">녹음 시작</button>
-        <span class="muted">마이크 허용이 필요합니다. 끝내면 바로 올라가고 위 목록에서 고른 상태가 됩니다.</span>
-    </p>
-    <p id="upload-status" role="status" aria-live="polite"></p>
-</section>
+        {% if files %}
+        <details class="folder">
+            <summary>서버 폴더에 있는 파일로 만들기</summary>
+            <select id="audio" aria-label="서버 폴더의 음성 파일">
+                <option value="">파일을 고르세요</option>
+                {% for f in files %}<option value="{{ f }}">{{ f }}</option>
+                {% endfor %}
+            </select>
+        </details>
+        {% endif %}
 
-<p id="status" role="status" aria-live="polite"></p>
-<ol id="progress"></ol>
+        <noscript>
+            <p class="note off">이 화면은 자바스크립트가 필요합니다.</p>
+        </noscript>
+    </section>
 
-<noscript>
-    <p class="banner warn">이 화면은 자바스크립트가 필요합니다.</p>
-</noscript>
+    <div class="hero">
+        <svg viewBox="0 0 260 400" aria-hidden="true">
+            <path class="wave w1" d="M70 122 A78 78 0 0 1 70 278 L70 262 A62 62 0 0 0 70 138 Z" />
+            <path class="wave w2" d="M70 82 A118 118 0 0 1 70 318 L70 302 A102 102 0 0 0 70 98 Z" />
+            <path class="wave w3" d="M70 42 A158 158 0 0 1 70 358 L70 342 A142 142 0 0 0 70 58 Z" />
+        </svg>
+        <button class="rec" id="rec" type="button" aria-label="녹음 시작">
+            <span><i class="stop"></i><span id="recLabel">녹음<br>시작</span></span>
+        </button>
+    </div>
+</div>
 
 <script>
-    const form = document.getElementById("run");
-    if (form) {
-        const status = document.getElementById("status");
-        const progress = document.getElementById("progress");
-        const button = document.getElementById("go");
-        const audio = document.getElementById("audio");
-        const upStatus = document.getElementById("upload-status");
-        const pick = document.getElementById("pick");
-        const rec = document.getElementById("rec");
+    const $ = (id) => document.getElementById(id);
+    const rec = $("rec"), go = $("go"), status = $("status"), recLabel = $("recLabel");
+    const pick = $("pick"), auto = $("auto"), audio = $("audio"); // audio는 서버 폴더에 파일이 있을 때만 있다.
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-        // 음성 바이트를 서버에 올리고, 돌려받은 이름을 목록에 넣어 고른 상태로 만든다.
-        async function upload(blob, type) {
-            upStatus.textContent = "올리는 중입니다...";
-            try {
-                const res = await fetch("/v1/voice-mail/upload", {
-                    method: "POST",
-                    headers: { "Content-Type": type },
-                    body: blob,
-                });
-                const text = await res.text();
-                if (res.status !== 201) {
-                    let message = text;
-                    try { message = JSON.parse(text).error || text; } catch (e) { /* 413처럼 JSON이 아닌 응답은 글 그대로 */ }
-                    upStatus.textContent = "올리지 못했습니다: " + message;
-                    return;
-                }
-                const name = JSON.parse(text).audio_path;
-                audio.add(new Option(name, name));
-                audio.value = name;
-                button.disabled = false;
-                upStatus.textContent = "올렸습니다: " + name;
-            } catch (err) {
-                upStatus.textContent = "서버에 연결하지 못했습니다: " + err;
-            }
-        }
+    let current = null;   // 지금 메일을 만들 음성 파일 이름 (서버 음성 폴더 안)
+    let recorder = null;  // 녹음 중일 때만 있다.
+    let timer = null;
 
-        pick.addEventListener("change", () => {
-            const file = pick.files[0];
-            if (file) upload(file, file.type);
-            pick.value = ""; // 같은 파일을 다시 골라도 change가 일어나게 비운다.
-        });
+    // 서버가 돌려준 오류 글에서 사람이 읽을 부분만 꺼낸다. (413처럼 JSON이 아닌 응답은 글 그대로)
+    function messageOf(text) {
+        try { return JSON.parse(text).error || text; } catch (e) { return text; }
+    }
 
-        let recorder = null;
-        rec.addEventListener("click", async () => {
-            if (recorder) { recorder.stop(); return; }
-            if (!navigator.mediaDevices || !window.MediaRecorder) {
-                upStatus.textContent = "이 브라우저는 녹음을 지원하지 않습니다. 파일로 올려 주세요.";
-                return;
-            }
-            let stream;
-            try {
-                stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            } catch (err) {
-                upStatus.textContent = "마이크를 쓸 수 없습니다: " + err.message;
-                return;
-            }
-            const chunks = [];
-            recorder = new MediaRecorder(stream);
-            recorder.ondataavailable = (e) => chunks.push(e.data);
-            recorder.onstop = () => {
-                stream.getTracks().forEach((t) => t.stop()); // 마이크 표시등을 끈다.
-                const type = recorder.mimeType; // 브라우저마다 다르다. (webm, ogg, mp4)
-                recorder = null;
-                rec.textContent = "녹음 시작";
-                upload(new Blob(chunks, { type }), type);
+    // 화면 상태: idle(대기) / recording(녹음 중) / ready(파일 준비됨) / processing(처리 중)
+    function show(state, text) {
+        clearInterval(timer);
+        document.body.dataset.state = state;
+        go.disabled = state !== "ready";
+        rec.disabled = state === "processing";
+        rec.setAttribute("aria-label", "녹음 시작");
+        recLabel.innerHTML = "녹음<br>시작";
+        if (state === "idle") status.textContent = text || "녹음 버튼을 눌러 말하거나, 파일을 불러오세요.";
+        if (state === "recording") {
+            rec.setAttribute("aria-label", "녹음 끝내기");
+            recLabel.textContent = "녹음 중";
+            let secs = 0;
+            const tick = () => {
+                status.textContent = "녹음 중 " + Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0") + " · 다시 누르면 끝납니다";
+                secs += 1;
             };
-            recorder.start();
-            rec.textContent = "녹음 끝내고 올리기";
-            upStatus.textContent = "녹음 중입니다...";
-        });
-
-        // 시작만 요청하고, 1초마다 진행을 물어 목록을 갱신한다.
-        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-        function showLines(lines) {
-            progress.replaceChildren(...lines.map((line) => {
-                const li = document.createElement("li");
-                li.textContent = line;
-                return li;
-            }));
+            tick();
+            timer = setInterval(tick, 1000);
         }
-
-        function appendLink(threadId, text) {
-            const link = document.createElement("a");
-            link.href = "/mail/" + encodeURIComponent(threadId);
-            link.textContent = text;
-            status.appendChild(link);
-        }
-
-        form.addEventListener("submit", async (event) => {
-            event.preventDefault();
-            const threadId = "web-" + Date.now();
-            button.disabled = true;
-            progress.replaceChildren();
-            status.textContent = "처리 중입니다...";
-            try {
-                const res = await fetch("/v1/voice-mail/start", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ thread_id: threadId, audio_path: audio.value }),
-                });
-                if (res.status !== 202) {
-                    const text = await res.text();
-                    let message = text;
-                    try { message = JSON.parse(text).error || text; } catch (e) { /* JSON이 아닌 응답은 글 그대로 보여 준다 */ }
-                    status.textContent = "시작하지 못했습니다: " + message;
-                    return;
-                }
-
-                while (true) {
-                    await sleep(1000);
-                    const r = await fetch("/v1/voice-mail/" + encodeURIComponent(threadId) + "/progress");
-                    if (!r.ok) {
-                        status.textContent = "진행 상황을 읽지 못했습니다. (" + r.status + ")";
-                        return;
-                    }
-                    const p = await r.json();
-                    showLines(p.progress);
-                    if (p.state === "waiting") {
-                        status.textContent = "사람의 확인이 필요해서 멈췄습니다. ";
-                        appendLink(threadId, "확인하러 가기");
-                        return;
-                    }
-                    if (p.state === "done") {
-                        status.textContent = "";
-                        appendLink(threadId, "완료되었습니다. 결과 보기");
-                        return;
-                    }
-                    if (p.state === "failed") {
-                        status.textContent = "실패: " + p.error + " ";
-                        appendLink(threadId, "(어디까지 저장됐는지 보기)");
-                        return;
-                    }
-                }
-            } catch (err) {
-                status.textContent = "서버에 연결하지 못했습니다: " + err;
-            } finally {
-                button.disabled = false;
+        if (state === "ready") {
+            recLabel.innerHTML = "다시<br>녹음";
+            if (text) {
+                status.textContent = text;
+            } else {
+                status.textContent = "파일이 준비됐어요. 메일 만들기를 눌러 주세요.";
             }
+        }
+        if (state === "processing") {
+            rec.setAttribute("aria-label", "처리 중");
+            recLabel.textContent = "처리 중";
+            status.textContent = text || "처리 중입니다...";
+        }
+    }
+
+    // 음성 바이트를 서버에 올리고, 돌려받은 이름을 지금 파일로 삼는다.
+    async function upload(blob, type) {
+        show("processing", "올리는 중입니다...");
+        try {
+            const res = await fetch("/v1/voice-mail/upload", {
+                method: "POST",
+                headers: { "Content-Type": type },
+                body: blob,
+            });
+            const text = await res.text();
+            if (res.status !== 201) {
+                show(current ? "ready" : "idle", "올리지 못했습니다: " + messageOf(text));
+                return;
+            }
+            current = JSON.parse(text).audio_path;
+            if (audio) {
+                audio.add(new Option(current, current));
+                audio.value = current;
+            }
+            if (auto.checked) { start(); } else { show("ready"); }
+        } catch (err) {
+            show(current ? "ready" : "idle", "서버에 연결하지 못했습니다: " + err);
+        }
+    }
+
+    pick.addEventListener("change", () => {
+        const file = pick.files[0];
+        if (file) upload(file, file.type);
+        pick.value = ""; // 같은 파일을 다시 골라도 change가 일어나게 비운다.
+    });
+
+    if (audio) {
+        audio.addEventListener("change", () => {
+            current = audio.value || null;
+            show(current ? "ready" : "idle");
         });
     }
+
+    rec.addEventListener("click", async () => {
+        if (recorder) { recorder.stop(); return; }
+        if (!navigator.mediaDevices || !window.MediaRecorder) {
+            show(current ? "ready" : "idle", "이 브라우저는 녹음을 지원하지 않습니다. 파일로 올려 주세요.");
+            return;
+        }
+        let stream;
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err) {
+            show(current ? "ready" : "idle", "마이크를 쓸 수 없습니다: " + err.message);
+            return;
+        }
+        const chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => chunks.push(e.data);
+        recorder.onstop = () => {
+            stream.getTracks().forEach((t) => t.stop()); // 마이크 표시등을 끈다.
+            const type = recorder.mimeType; // 브라우저마다 다르다. (webm, ogg, mp4)
+            recorder = null;
+            upload(new Blob(chunks, { type }), type);
+        };
+        recorder.start();
+        show("recording");
+    });
+
+    function appendLink(threadId, text) {
+        const link = document.createElement("a");
+        link.href = "/mail/" + encodeURIComponent(threadId);
+        link.textContent = text;
+        status.append(" ", link);
+    }
+
+    // 시작만 요청하고, 1초마다 진행을 물어 지금 하는 일을 보여 준다. 사람의 확인이 필요하거나 끝나면 결과 화면으로 간다.
+    async function start() {
+        const threadId = "web-" + Date.now();
+        show("processing", "시작하는 중입니다...");
+        try {
+            const res = await fetch("/v1/voice-mail/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ thread_id: threadId, audio_path: current }),
+            });
+            if (res.status !== 202) {
+                show("ready", "시작하지 못했습니다: " + messageOf(await res.text()));
+                return;
+            }
+            while (true) {
+                await sleep(1000);
+                const r = await fetch("/v1/voice-mail/" + encodeURIComponent(threadId) + "/progress");
+                if (!r.ok) {
+                    show("ready", "진행 상황을 읽지 못했습니다. (" + r.status + ")");
+                    return;
+                }
+                const p = await r.json();
+                if (p.progress.length) status.textContent = p.progress[p.progress.length - 1];
+                if (p.state === "waiting" || p.state === "done") {
+                    location.href = "/mail/" + encodeURIComponent(threadId);
+                    return;
+                }
+                if (p.state === "failed") {
+                    show("ready", "실패: " + p.error);
+                    appendLink(threadId, "(어디까지 저장됐는지 보기)");
+                    return;
+                }
+            }
+        } catch (err) {
+            show("ready", "서버에 연결하지 못했습니다: " + err);
+        }
+    }
+
+    go.addEventListener("click", start);
+    show("idle");
 </script>
 {% endblock %}

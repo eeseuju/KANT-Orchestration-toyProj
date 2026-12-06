@@ -1,9 +1,9 @@
-use crate::api::{AppState, load_view};
+use crate::api::{AppState, Live, live, load_view};
 use crate::engine::checkpoint::Checkpointer;
 use crate::llm::Llm;
 use crate::voicemail::contacts::ContactStore;
 use crate::voicemail::llm_nodes::mime_for;
-use crate::voicemail::progress::label;
+use crate::voicemail::state::VoiceMailState;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -26,9 +26,7 @@ static PAGES: LazyLock<Environment<'static>> = LazyLock::new(|| {
     env.add_template("index.html", include_str!("../templates/index.html")).unwrap();
     env.add_template("mail.html", include_str!("../templates/mail.html")).unwrap();
     env.add_template("not_found.html", include_str!("../templates/not_found.html")).unwrap();
-
-    // 템플릿 안에서 노트 이름을 라벨로 나타냄
-    env.add_filter("node_label", |node: String| label(&node).to_string());
+    env.add_template("runs.html", include_str!("../templates/runs.html")).unwrap();
     env
 });
 
@@ -74,7 +72,7 @@ where
     )
 }
 
-// GET /mail/{thread_id} : 실행 결과를 보낸 메일함 모양으로 보여주는 화면
+// GET /mail/{thread_id} : 실행 결과(메일, 확인 질문, 진행 상태)를 보여주는 화면
 async fn mail<A, T, C, P>(
     State(st): State<Arc<AppState<A, T, C, P>>>,
     Path(thread_id): Path<String>,
@@ -104,6 +102,93 @@ where
     }
 }
 
+// 실행 하나의 상태: (걸러내기용 키, 표시 글, 덧붙이는 설명)
+fn classify(status: &str, s: &VoiceMailState, live: Live) -> (&'static str, &'static str, String) {
+    match status {
+        "done" if s.discarded => ("discarded", "폐기", String::new()),
+        "done" => ("sent", "보냄", String::new()),
+        "waiting" => ("waiting", "대기", String::new()),
+        // 저장된 마지막 기록이 running인 경우: 실패는 서버 메모리에만 있다.
+        _ => match live {
+            Live::Failed(e) => ("failed", "실패", e),
+            Live::Running => ("running", "진행 중", String::new()),
+            Live::Unknown => ("stalled", "멈춤", "서버를 다시 켠 뒤라 원인을 알 수 없어요.".to_string()),
+        },
+    }
+}
+
+// 실행 번호(web-<밀리초>)에서 시각을 읽는다. 읽지 못하면 번호를 그대로 쓴다.
+fn when_of(thread_id: &str) -> String {
+    thread_id
+        .strip_prefix("web-")
+        .and_then(|ms| ms.parse::<i64>().ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| thread_id.to_string())
+}
+
+// GET /runs : 모든 실행의 상태를 모아 보는 실행기록 화면
+async fn runs<A, T, C, P>(State(st): State<Arc<AppState<A, T, C, P>>>) -> Response
+where
+    A: Llm + 'static,
+    T: Llm + 'static,
+    C: ContactStore + 'static,
+    P: Checkpointer + Clone + 'static,
+{
+    let mut cps = match st.saver.latest_of_all().await {
+        Ok(cps) => cps,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("기록을 읽지 못했습니다.: {e}"),
+            )
+                .into_response();
+        }
+    };
+    // 최신순은 실행 번호(web-시각) 글자 순서로 대신한다. 시각 칼럼을 읽게 되면 그것으로 바꾼다.
+    cps.sort_by(|a, b| b.thread_id.cmp(&a.thread_id));
+
+    // 걸러내기 칩: 실제로 있는 상태만, 이 순서로
+    const CHIPS: [(&str, &str); 6] = [
+        ("sent", "보냄"),
+        ("waiting", "대기"),
+        ("discarded", "폐기"),
+        ("running", "진행 중"),
+        ("failed", "실패"),
+        ("stalled", "멈춤"),
+    ];
+    let mut counts = std::collections::HashMap::new();
+    let items: Vec<Value> = cps
+        .into_iter()
+        .filter_map(|c| {
+            let s: VoiceMailState = serde_json::from_value(c.state).ok()?;
+            let lv = live(&st.runs, &c.thread_id);
+            let busy = matches!(lv, Live::Running); // 돌고 있는 실행은 지울 수 없다
+            let (key, label, detail) = classify(c.status.as_str(), &s, lv);
+            *counts.entry(key).or_insert(0usize) += 1;
+            Some(context! {
+                thread_id => &c.thread_id,
+                when => when_of(&c.thread_id),
+                to_name => s.recipient_name,
+                to_email => s.recipient_email,
+                subject => s.subject,
+                key => key,
+                label => label,
+                detail => detail,
+                busy => busy,
+            })
+        })
+        .collect();
+    let chips: Vec<Value> = CHIPS
+        .iter()
+        .filter_map(|(key, label)| {
+            counts.get(key).map(|n| context! { key => *key, label => *label, count => *n })
+        })
+        .collect();
+    let total = items.len();
+    render(StatusCode::OK, "runs.html", context! { items => items, chips => chips, total => total })
+}
+
 // 화면용 경로
 pub fn routes<A, T, C, P>() -> Router<Arc<AppState<A, T, C, P>>>
 where 
@@ -115,6 +200,7 @@ where
     Router::new()
         .route("/", get(index::<A, T, C, P>))
         .route("/mail/{thread_id}", get(mail::<A, T, C, P>))
+        .route("/runs", get(runs::<A, T, C, P>))
 }
 
 #[cfg(test)]
@@ -144,6 +230,7 @@ mod tests {
                 "result_message": "발송 완료 (콘솔 로그만, 실제 발송 아님): kim@example.com"
             },
             "contact": {"name": "김대리", "email": "kim@example.com", "action": "existing"},
+            "transcript": "김대리한테 내일 3시 회의 되는지 물어봐줘",
             "ask": null,
             "discarded": false
         })
@@ -171,11 +258,14 @@ mod tests {
         let empty = page("index.html", context! { files => Vec::<String>::new() });
         assert!(empty.contains(r#"type="file""#));
         assert!(empty.contains(r#"id="rec""#));
-        assert!(empty.contains(r#"id="go" type="submit" disabled"#)); // 올리기 전에는 실행할 수 없다.
+        assert!(empty.contains(r#"id="go" type="button" disabled"#)); // 올리기 전에는 실행할 수 없다.
+        assert!(!empty.contains(r#"id="audio""#)); // 폴더에 파일이 없으면 고르는 칸도 없다.
 
+        // 서버 폴더에 파일이 있어도 처음에는 아무것도 고르지 않은 상태라 실행 버튼은 꺼져 있다.
         let some = page("index.html", context! { files => vec!["memo.wav"] });
         assert!(some.contains(r#"type="file""#));
-        assert!(!some.contains(r#"id="go" type="submit" disabled"#));
+        assert!(some.contains(r#"<option value="memo.wav">"#));
+        assert!(some.contains(r#"id="go" type="button" disabled"#));
     }
 
     #[test]
@@ -183,19 +273,30 @@ mod tests {
         let html = page("mail.html", context! { view => view("done") });
         assert!(html.contains("kim@example.com"));
         assert!(html.contains("내일 3시 회의 가능하신지요."));
-        assert!(html.contains("실제로 발송되지 않았습니다"));
+        assert!(html.contains("실제로 보내지는 않았어요"));
         assert!(html.contains("주소록에 있던 연락처"));
-        assert!(html.contains("★★☆☆☆")); // 1회차 2점
+        assert!(html.contains("2점") && html.contains("5점")); // 검수 이력
         assert!(html.contains("기한이 없습니다"));
-        assert!(html.contains("음성 분석")); // 노드 이름이 사용자용 이름으로
-        assert!(html.contains("mystery")); // 모르는 노드는 그대로
+        assert!(html.contains("[실행 번호 t1]"));
+    }
+
+    #[test]
+    fn transcript_toggle_appears_only_when_there_is_a_transcript() {
+        let html = page("mail.html", context! { view => view("done") });
+        assert!(html.contains(r#"id="said-btn""#));
+        assert!(html.contains("김대리한테 내일 3시 회의 되는지 물어봐줘"));
+
+        let mut v = view_json("done");
+        v["transcript"] = json!("");
+        let html = page("mail.html", context! { view => Value::from(Serde(&v)) });
+        assert!(!html.contains(r#"id="said-btn""#));
     }
 
     #[test]
     fn unfinished_run_gets_a_warning_instead_of_the_simulation_notice() {
         let html = page("mail.html", context! { view => view("running") });
-        assert!(html.contains("아직 끝나지 않았습니다"));
-        assert!(!html.contains("실제로 발송되지 않았습니다"));
+        assert!(html.contains("아직 끝나지 않았어요"));
+        assert!(!html.contains("실제로 보내지는 않았어요"));
     }
 
     #[test]
@@ -240,11 +341,11 @@ mod tests {
             {"id": 9, "name": "김대리", "email": "b@example.com"}
         ]});
         let html = page("mail.html", context! { view => waiting_view(ask) });
-        assert!(html.contains("확인 대기 중"));
+        assert!(html.contains("누구에게 보낼까요?"));
         assert!(html.contains(r#"data-answer="pick_contact""#));
         assert!(html.contains(r#"value="3""#) && html.contains("b@example.com"));
         assert!(html.contains(r#"value="9""#));
-        assert!(!html.contains("실제로 발송되지 않았습니다"));
+        assert!(!html.contains("실제로 보내지는 않았어요"));
     }
 
     #[test]
@@ -275,6 +376,10 @@ mod tests {
         assert!(html.contains(r#"value="회의 확인""#)); // 제목이 입력칸에 들어 있다
         assert!(html.contains("내일 3시 회의 가능하신지요.")); // 본문이 입력칸에 들어 있다
         assert!(html.contains(r#"data-thread="t1""#));
+        // 고쳐서 승인: 입력칸은 처음에 숨겨져 있고, 누르면 나타난다.
+        assert!(html.contains(r#"data-edit="on""#) && html.contains(r#"data-edit="off""#));
+        assert!(html.contains(r#"name="subject" form="ask-form""#));
+        assert!(html.contains(r#"id="acts-edit" hidden"#));
     }
 
     #[test]
@@ -304,6 +409,6 @@ mod tests {
         v["discarded"] = json!(true);
         let html = page("mail.html", context! { view => Value::from(Serde(&v)) });
         assert!(html.contains("폐기됨"));
-        assert!(!html.contains("실제로 발송되지 않았습니다"));
+        assert!(!html.contains("실제로 보내지는 않았어요"));
     }
 }

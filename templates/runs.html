@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}실행기록{% endblock %}
+{% block page %}page-mail{% endblock %}
+{% block content %}
+<div class="head"><i class="dot dot-gray"></i>
+    <div>
+        <h1>실행기록</h1>
+        <p class="sub">지금까지 만든 메일의 진행 상태예요. 실패 이유는 서버를 다시 켜면 사라져요.</p>
+    </div>
+</div>
+
+{% if items %}
+<div class="chips" role="group" aria-label="상태별로 보기">
+    <button class="chip" type="button" data-filter="" aria-pressed="true">전체 {{ total }}</button>
+    {% for c in chips %}
+    <button class="chip" type="button" data-filter="{{ c.key }}" aria-pressed="false">{{ c.label }} {{ c.count }}</button>
+    {% endfor %}
+</div>
+
+<ul class="runs-list" id="runs-list">
+    {% for r in items %}
+    <li data-status="{{ r.key }}">
+        <a href="/mail/{{ r.thread_id|urlencode }}">
+            <span class="when">{{ r.when }}</span>
+            <span class="who">{% if r.to_name %}{{ r.to_name }}{% if r.to_email %} <span class="muted">&lt;{{ r.to_email }}&gt;</span>{% endif %}{% else %}<span class="muted">(받는 사람 미정)</span>{% endif %}</span>
+            <span class="what">{% if r.subject %}{{ r.subject }}{% else %}<span class="muted">(제목 없음)</span>{% endif %}</span>
+            <span class="state"><span class="badge b-{{ r.key }}">{{ r.label }}</span>{% if r.detail %}<span class="detail">{{ r.detail }}</span>{% endif %}</span>
+        </a>
+        <button class="trash" type="button" data-id="{{ r.thread_id }}" {% if r.busy %}disabled
+            title="실행 중이라 지울 수 없어요"{% else %}title="삭제"{% endif %} aria-label="삭제">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+            </svg>
+        </button>
+    </li>
+    {% endfor %}
+</ul>
+
+<script>
+    // 상태 칩: 누른 상태의 줄만 남긴다. (서버를 다시 부르지 않는다)
+    (() => {
+        const chips = document.querySelectorAll(".chip");
+        const rows = document.querySelectorAll("#runs-list li");
+        chips.forEach((chip) => chip.addEventListener("click", () => {
+            chips.forEach((c) => c.setAttribute("aria-pressed", c === chip));
+            rows.forEach((row) => { row.hidden = chip.dataset.filter !== "" && row.dataset.status !== chip.dataset.filter; });
+        }));
+
+        // 삭제: 한 번 확인하고, 지우면 화면을 새로 읽는다.
+        document.getElementById("runs-list").addEventListener("click", async (event) => {
+            const btn = event.target.closest(".trash");
+            if (!btn || btn.disabled) return;
+            if (!confirm("이 실행기록을 지울까요? 되돌릴 수 없어요.")) return;
+            btn.disabled = true;
+            try {
+                const res = await fetch("/v1/voice-mail/" + encodeURIComponent(btn.dataset.id), { method: "DELETE" });
+                if (res.status === 204) { location.reload(); return; }
+                let message = await res.text();
+                try { message = JSON.parse(message).error || message; } catch (e) { /* JSON이 아니면 글 그대로 */ }
+                alert("지우지 못했어요: " + message);
+            } catch (err) {
+                alert("서버에 연결하지 못했어요: " + err);
+            }
+            btn.disabled = false;
+        });
+    })();
+</script>
+{% else %}
+<p class="muted">아직 실행한 기록이 없어요.</p>
+{% endif %}
+{% endblock %}
